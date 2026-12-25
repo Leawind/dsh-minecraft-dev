@@ -236,7 +236,7 @@ test('a failed multi-phase registration rolls back the watches it started', asyn
 	assert.equal((await within(first.hooks.done)).status, 'killed')
 })
 
-test('phases is only for watch and watch does not use wait', async () => {
+test('phases is only for watch', async () => {
 	const jobs = new FakeJobs()
 	const tool = mcRunTool(jobs)
 	const exec = {
@@ -248,10 +248,6 @@ test('phases is only for watch and watch does not use wait', async () => {
 	await assert.rejects(
 		tool.execute({ action: 'start', workspace: '/workspace', id: 'client', phases: ['in-world'] }, exec),
 		/phases applies only to watch/,
-	)
-	await assert.rejects(
-		tool.execute({ action: 'watch', workspace: '/workspace', run: 'x', wait: 'in-world', phases: ['in-world'] }, exec),
-		/watch uses phases, not wait/,
 	)
 	assert.equal(jobs.jobs.size, 0)
 })

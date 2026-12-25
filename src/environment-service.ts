@@ -14,7 +14,16 @@ import {
 	type RunEnvironment,
 } from './environments.ts'
 import { activeRunOf, isAlive, listRuns, findRun } from './run-state.ts'
-import { configKind, findConfig, runView, startConfig, stopConfig, waitForPhase, type RunView } from './run-service.ts'
+import {
+	configKind,
+	findConfig,
+	runStateOf,
+	runView,
+	startConfig,
+	stopConfig,
+	waitForPhase,
+	type RunView,
+} from './run-service.ts'
 import type { RunOrigin } from './run-state.ts'
 
 /** One player identity in an environment and its newest client run, if any. */
@@ -84,7 +93,7 @@ async function environmentByI(workspace: string, id: string): Promise<RunEnviron
  * server, and one identity must never get two live clients.
  */
 const pendingServers = new Map<string, Promise<{ server?: RunView; started: boolean }>>()
-const pendingJoins = new Map<string, Promise<{ run: RunView; existing: boolean }>>()
+const pendingJoins = new Map<string, { promise: Promise<{ run: RunView; existing: boolean }>; waiting: boolean }>()
 
 function pendingKey(...parts: string[]): string {
 	return parts.join('\u0000')
@@ -173,6 +182,31 @@ export async function joinEnvironment(
 	origin: RunOrigin,
 	timeoutMs = 240_000,
 ): Promise<{ run: RunView; existing: boolean }> {
+	return joinEnvironmentByMode(workspace, environmentId, identityInput, origin, 'wait', timeoutMs)
+}
+
+/**
+ * Join only when the environment's live server is already ready. This never
+ * starts or waits for the server: the caller watches the ready phase first, so
+ * an agent's launch call cannot sit on a slow server startup.
+ */
+export async function joinEnvironmentReady(
+	workspace: string,
+	environmentId: string,
+	identityInput: string,
+	origin: RunOrigin,
+): Promise<{ run: RunView; existing: boolean }> {
+	return joinEnvironmentByMode(workspace, environmentId, identityInput, origin, 'ready', 0)
+}
+
+async function joinEnvironmentByMode(
+	workspace: string,
+	environmentId: string,
+	identityInput: string,
+	origin: RunOrigin,
+	mode: 'wait' | 'ready',
+	timeoutMs: number,
+): Promise<{ run: RunView; existing: boolean }> {
 	const environment = await environmentByI(workspace, environmentId)
 	if (environment.client === undefined) throw new Error(`environment "${environment.id}" has no client config`)
 	if (environment.address === undefined) throw new Error(`environment "${environment.id}" has no server address`)
@@ -181,7 +215,14 @@ export async function joinEnvironment(
 		throw new Error(`invalid player identity "${identityInput}": use 1-16 letters, digits or "_"`)
 	const key = pendingKey(workspace, environment.id, 'client', identity)
 	const pending = pendingJoins.get(key)
-	if (pending !== undefined) return pending
+	if (pending !== undefined) {
+		if (mode === 'ready' && pending.waiting) {
+			throw new Error(
+				`identity "${identity}" already has a join waiting for the environment server; retry when that join finishes`,
+			)
+		}
+		return pending.promise
+	}
 	const promise = joinEnvironmentNow(
 		workspace,
 		environment,
@@ -189,13 +230,34 @@ export async function joinEnvironment(
 		environment.address,
 		identity,
 		origin,
+		mode,
 		timeoutMs,
 	)
-	pendingJoins.set(key, promise)
+	const record = { promise, waiting: mode === 'wait' }
+	pendingJoins.set(key, record)
 	try {
 		return await promise
 	} finally {
-		if (pendingJoins.get(key) === promise) pendingJoins.delete(key)
+		if (pendingJoins.get(key) === record) pendingJoins.delete(key)
+	}
+}
+
+/** A ready server the client may connect to now; never start or wait for one. */
+async function requireReadyServer(workspace: string, environment: RunEnvironment): Promise<void> {
+	if (environment.server === undefined) throw new Error(`environment "${environment.id}" has no server`)
+	const live = [...runsOfEnvironment(workspace, environment.id)]
+		.reverse()
+		.find((record) => record.kind === 'server' && isAlive(record.pid))
+	if (live === undefined) {
+		throw new Error(
+			`environment "${environment.id}" has no running server; start it and watch its ready phase before joining`,
+		)
+	}
+	const state = await runStateOf(live)
+	if (!state.readiness.serverReady) {
+		throw new Error(
+			`environment "${environment.id}" server ${live.runId} is not ready; watch its ready phase before joining`,
+		)
 	}
 }
 
@@ -206,6 +268,7 @@ async function joinEnvironmentNow(
 	address: string,
 	identity: string,
 	origin: RunOrigin,
+	mode: 'wait' | 'ready',
 	timeoutMs: number,
 ): Promise<{ run: RunView; existing: boolean }> {
 	const clientConfig = await findConfig(workspace, clientId)
@@ -221,8 +284,12 @@ async function joinEnvironmentNow(
 		.at(-1)
 	if (live !== undefined) return { run: runView(live), existing: true }
 
-	const ensured = await ensureEnvironmentServer(workspace, environment, origin)
-	if (ensured.server !== undefined) await waitForServerReady(ensured.server, timeoutMs)
+	if (mode === 'ready') {
+		await requireReadyServer(workspace, environment)
+	} else {
+		const ensured = await ensureEnvironmentServer(workspace, environment, origin)
+		if (ensured.server !== undefined) await waitForServerReady(ensured.server, timeoutMs)
+	}
 	await rememberPlayer(workspace, environment.id, identity)
 	const run = await startConfig(workspace, clientId, origin, {
 		environmentId: environment.id,

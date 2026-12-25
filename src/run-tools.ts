@@ -21,15 +21,18 @@ import {
 	runViews,
 	startConfig,
 	stopConfig,
-	waitForPhase,
 	type RunView,
 } from './run-service.ts'
 import { findRun } from './run-state.ts'
 import { isAlive } from './run-state.ts'
 import type { RunRecord } from './run-state.ts'
 import { readEnvironment } from './environments.ts'
-import { environmentView, ensureEnvironmentServer, joinEnvironment, stopEnvironment } from './environment-service.ts'
-import type { Phase } from './readiness.ts'
+import {
+	environmentView,
+	ensureEnvironmentServer,
+	joinEnvironmentReady,
+	stopEnvironment,
+} from './environment-service.ts'
 import { WATCH_PHASES, registerRunWatches, watchJobRegistry, watchTargetsOf } from './run-watch.ts'
 import { dataDir, usesIsolatedDesktop } from './runs.ts'
 import { captureWindow, chooseShotChannel, readCapture, type ShotChannel } from './capture.ts'
@@ -41,14 +44,6 @@ import { captureInGame } from './game-shot.ts'
 import { attachShotImage, prepareShotImage } from './shot-image.ts'
 
 const schema = <T extends ValueSchemaSpec>(spec: T): T => spec
-
-/** The phase a `wait` argument names; `ready` is how a dedicated server reports it. */
-function phaseOf(wait: unknown): Phase | undefined {
-	if (typeof wait !== 'string' || wait === '') return undefined
-	if (wait === 'ready' || wait === 'connected') return 'in-world'
-	const phases: readonly string[] = ['window', 'title', 'loading-world', 'in-world']
-	return phases.includes(wait) ? (wait as Phase) : undefined
-}
 
 /** The failure step in the words a caller can act on. */
 const STAGES: Record<string, string> = {
@@ -110,26 +105,6 @@ function startedRun(run: Awaited<ReturnType<typeof startConfig>>) {
 		...(run.origin === undefined ? {} : { origin: run.origin }),
 		...(run.jdwpPort === undefined ? {} : { jdwp_port: run.jdwpPort }),
 	}
-}
-
-/** What the progress phases are called in the notes a caller reads. */
-const PHASE_TEXT: Record<Phase, string> = {
-	launching: '正在启动',
-	window: '窗口已创建',
-	title: '标题画面',
-	'loading-world': '正在加载世界',
-	'in-world': '已进入世界',
-}
-
-/** One sentence a caller can act on, in the vocabulary of the outcome. */
-function describeOutcome(outcome: string, wanted: Phase, reached: Phase | undefined, seconds: number): string {
-	const where = reached === undefined ? '还没有任何进展标记' : `${PHASE_TEXT[reached]} [${reached}]`
-	if (outcome === 'ready') return `已就绪：${where}（等到 ${wanted}）`
-	if (outcome === 'failed') return `失败：${where}；日志里有崩溃报告，这不是正常退出`
-	if (outcome === 'incomplete')
-		return `未完成：${seconds}s 内没等到 ${wanted}，最后 ${where}。进程还在，可继续用 status 跟进——这不等于失败`
-	if (outcome === 'completed') return `进程已正常退出（${where}），没有等到 ${wanted}`
-	return `仍在启动：${where}，等待 ${wanted}`
 }
 
 const OUTPUT_SCHEMA = schema({
@@ -260,7 +235,7 @@ export function registerRunTools(ctx: Context, defaultWorkspace: string | undefi
 			name: 'mc_run',
 			description: [
 				"A workspace's Minecraft run configs and game processes. Configs: `.dsh/minecraft-dev/runs/<id>.json` (file stem = id), edited with file tools; this tool never inspects the project (call `gradlew tasks`). Environments: `.dsh/minecraft-dev/environments/<id>.json` (server/client/address); start/identity/stop/status manage them. `start` repeats; target a run by id.",
-				'status.outcome: running | ready | incomplete | failed | completed. `exec` attaches via JDK Attach; `shot` returns an image. `watch` starts async phase jobs and returns immediately; `wait` blocks for one phase. ConfigFile, EnvironmentFile, RunContext and phases: `minecraft-dev-tools` skill.',
+				'status.outcome: running | ready | incomplete | failed | completed. `exec` attaches via JDK Attach; `shot` returns an image. `start` returns immediately; `watch` starts async phase jobs and notifies when a phase is reached. ConfigFile, EnvironmentFile, RunContext and phases: `minecraft-dev-tools` skill.',
 			].join(String.fromCharCode(10)),
 			parameters: {
 				action: {
@@ -339,12 +314,6 @@ export function registerRunTools(ctx: Context, defaultWorkspace: string | undefi
 					type: 'number',
 					description: 'logs: seconds to wait for new lines (0-60).',
 				},
-				wait: {
-					type: 'string',
-					enum: ['window', 'title', 'loading-world', 'in-world', 'ready', 'connected'],
-					description:
-						'start: window = window created; title = main menu; loading-world = loading save/server; connected/in-world = player in world; ready = server up. Omit to return after launch.',
-				},
 				phases: {
 					type: 'array',
 					items: { type: 'string', enum: [...WATCH_PHASES] },
@@ -353,7 +322,7 @@ export function registerRunTools(ctx: Context, defaultWorkspace: string | undefi
 				},
 				timeout: {
 					type: 'number',
-					description: 'wait: seconds (240); watch: seconds per phase (240); exec / shot: deadline (30, max 600).',
+					description: 'watch: seconds per phase (240); exec / cmd / shot: deadline (30, max 600).',
 				},
 			},
 			isConcurrencySafe: () => false,
@@ -457,30 +426,25 @@ export function registerRunTools(ctx: Context, defaultWorkspace: string | undefi
 				if (!path.isAbsolute(workspace)) throw new Error('workspace must be an absolute path')
 				const action = String(args.action)
 				if (action !== 'watch' && args.phases !== undefined) {
-					throw new Error('phases applies only to watch; call start without wait, then watch')
-				}
-				if (action === 'watch' && args.wait !== undefined) {
-					throw new Error('watch uses phases, not wait')
+					throw new Error('phases applies only to watch; start returns immediately, then watch')
 				}
 				const notes: string[] = []
 				const environmentId =
 					typeof args.environment === 'string' && args.environment.trim() !== '' ? args.environment.trim() : undefined
 				const identity =
 					typeof args.identity === 'string' && args.identity.trim() !== '' ? args.identity.trim() : undefined
-				const seconds = Math.min(Math.max(Number.isFinite(args.timeout) ? Number(args.timeout) : 240, 5), 1800)
 				if (identity !== undefined && environmentId === undefined) {
 					throw new Error('identity requires environment')
 				}
 
 				if (action === 'status') {
-					const wanted = phaseOf(args.wait)
 					const records =
 						environmentId === undefined
 							? runViews(workspace)
 									.map((view) => findRun(view.runId))
 									.filter((record): record is NonNullable<typeof record> => record !== undefined)
 							: await environmentRecords(workspace, environmentId)
-					const states = await Promise.all(records.map((record) => runStateOf(record, wanted)))
+					const states = await Promise.all(records.map((record) => runStateOf(record)))
 					if (states.length === 0) {
 						notes.push(
 							environmentId === undefined
@@ -532,6 +496,7 @@ export function registerRunTools(ctx: Context, defaultWorkspace: string | undefi
 						exec.rootCallId !== ''
 							? { callId: exec.callId, rootCallId: exec.rootCallId }
 							: undefined
+					const seconds = Math.min(Math.max(Number.isFinite(args.timeout) ? Number(args.timeout) : 240, 5), 1800)
 					const watches = registerRunWatches({
 						registry,
 						owner,
@@ -550,44 +515,23 @@ export function registerRunTools(ctx: Context, defaultWorkspace: string | undefi
 						throw new Error('use either environment or id for start, not both')
 					const environment = await readEnvironment(workspace, environmentId)
 					if (environment === undefined) throw new Error(`no environment with id "${environmentId}" in ${workspace}`)
-					const wanted = phaseOf(args.wait)
 					if (identity === undefined) {
-						if (wanted === 'window' || wanted === 'title' || wanted === 'loading-world') {
-							throw new Error('without an identity, wait applies to the environment server and accepts "ready"')
-						}
 						const server = await ensureEnvironmentServer(workspace, environment, 'agent')
-						if (server.server === undefined) {
-							throw new Error(`environment "${environmentId}" has no server; pass identity to join a client`)
-						}
-						notes.push('环境服务端已启动；用 start + identity 可随时加入客户端。')
-						if (wanted === undefined) {
-							return { action, workspace, run: startedRun(server.server), notes }
-						}
-						const record = findRun(server.server.runId)
-						if (record === undefined) throw new Error(`run ${server.server.runId} vanished before it could be watched`)
-						const state = await waitForPhase(record, 'in-world', seconds * 1000)
-						notes.push(describeOutcome(state.outcome, 'in-world', state.readiness.phase, seconds))
-						if (state.readiness.crashReport !== undefined) notes.push(`崩溃报告：${state.readiness.crashReport}`)
-						return { action, workspace, run: startedRun(server.server), runs: [runRowOf(state)], notes }
-					}
-					const joined = await joinEnvironment(workspace, environmentId, identity, 'agent', seconds * 1000)
-					if (joined.existing) notes.push(`身份 ${identity} 已在环境 ${environmentId} 中运行，复用现有客户端。`)
-					notes.push(`玩家身份 ${identity} 已加入环境 ${environmentId}。`)
-					const started = startedRun(joined.run)
-					if (wanted === undefined) {
-						return { action, workspace, run: started, notes }
-					}
-					const record = findRun(joined.run.runId)
-					if (record === undefined) throw new Error(`run ${joined.run.runId} vanished before it could be watched`)
-					const state = await waitForPhase(record, wanted, seconds * 1000)
-					notes.push(describeOutcome(state.outcome, wanted, state.readiness.phase, seconds))
-					if ((wanted === 'window' || wanted === 'title') && joined.run.kind === 'client') {
+						if (server.server === undefined) throw new Error(`environment "${environmentId}" has no server`)
 						notes.push(
-							`wait "${wanted}" 只确认${wanted === 'window' ? '窗口已创建' : '标题画面已出现'}，不确认是否进入世界；要确认进入存档或服务器请用 wait: "connected"。`,
+							server.started
+								? '环境服务端已在后台启动；用 watch 订阅 ready，就绪后再用 start + identity 加入客户端。'
+								: '环境服务端已在运行；用 watch 订阅 ready，就绪后再用 start + identity 加入客户端。',
 						)
+						return { action, workspace, run: startedRun(server.server), notes }
 					}
-					if (state.readiness.crashReport !== undefined) notes.push(`崩溃报告：${state.readiness.crashReport}`)
-					return { action, workspace, run: started, runs: [runRowOf(state)], notes }
+					// Joining never waits here: the server must already be ready. The agent
+					// subscribes to ready first, so a slow server cannot park this call.
+					const joined = await joinEnvironmentReady(workspace, environmentId, identity, 'agent')
+					if (joined.existing) notes.push(`身份 ${identity} 已在环境 ${environmentId} 中运行，复用现有客户端。`)
+					else notes.push(`玩家身份 ${identity} 已启动客户端加入环境 ${environmentId}。`)
+					notes.push('用 watch 订阅客户端的 in-world 阶段。')
+					return { action, workspace, run: startedRun(joined.run), notes }
 				}
 
 				if (action === 'start') {
@@ -612,30 +556,8 @@ export function registerRunTools(ctx: Context, defaultWorkspace: string | undefi
 						notes.push(`quickPlay 连接服务器 ${config.quickPlay.multiplayer}`)
 					}
 					const started = startedRun(run)
-					const wanted = phaseOf(args.wait)
-					if (wanted === undefined) {
-						notes.push('进程在后台运行；要等就绪请带 wait，跟进状态用 status 或 logs。')
-						return { action, workspace, run: started, notes }
-					}
-					const record = findRun(run.runId)
-					if (record === undefined) throw new Error(`run ${run.runId} vanished before it could be watched`)
-					const state = await waitForPhase(record, wanted, seconds * 1000)
-					notes.push(describeOutcome(state.outcome, wanted, state.readiness.phase, seconds))
-					if ((wanted === 'window' || wanted === 'title') && run.kind === 'client') {
-						notes.push(
-							`wait "${wanted}" 只确认${wanted === 'window' ? '窗口已创建' : '标题画面已出现'}，不确认是否进入世界；要确认进入存档或服务器请用 wait: "connected"。`,
-						)
-					}
-					// Quick play fails quietly: a wrong save name, or a launcher that drops
-					// the flags, leaves the client sitting at the title screen with nothing
-					// in the log to say so.
-					if (world !== undefined && state.outcome === 'incomplete' && state.readiness.phase === 'title') {
-						notes.push(
-							`客户端停在标题画面：quick play 没有生效。确认存档 ${world} 在游戏目录的 saves/${world} 里，并确认这个启动目标接受 --quickPlaySingleplayer`,
-						)
-					}
-					if (state.readiness.crashReport !== undefined) notes.push(`崩溃报告：${state.readiness.crashReport}`)
-					return { action, workspace, run: started, runs: [runRowOf(state)], notes }
+					notes.push('进程在后台运行；用 watch 订阅阶段，status 和 logs 查看当前状态。')
+					return { action, workspace, run: started, notes }
 				}
 
 				if (action === 'stop') {

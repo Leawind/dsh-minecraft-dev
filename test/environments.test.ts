@@ -14,6 +14,7 @@ import {
 	ensureEnvironmentServer,
 	environmentView,
 	joinEnvironment,
+	joinEnvironmentReady,
 	stopEnvironment,
 } from '../src/environment-service.ts'
 import { findRun, isAlive, listRuns } from '../src/run-state.ts'
@@ -143,6 +144,10 @@ test('a server keeps running while clients join, leave and rejoin by identity', 
 	const environment = await readEnvironment(workspace, 'test')
 	assert.ok(environment)
 
+	// A ready-only join must not start the environment server as a side effect.
+	await assert.rejects(joinEnvironmentReady(workspace, 'test', 'Eve', 'agent'), /has no running server/)
+	assert.equal(listRuns().filter((record) => record.environmentId === 'test' && record.kind === 'server').length, 0)
+
 	const first = await ensureEnvironmentServer(workspace, environment, 'agent')
 	assert.equal(first.started, true)
 	assert.ok(first.server)
@@ -166,7 +171,7 @@ test('a server keeps running while clients join, leave and rejoin by identity', 
 	assert.doesNotMatch(aliceLog, /Stored/)
 	assert.doesNotMatch(aliceLog, /quickPlaySingleplayer/)
 
-	const joinedBob = await joinEnvironment(workspace, 'test', 'Bob', 'agent', 10_000)
+	const joinedBob = await joinEnvironmentReady(workspace, 'test', 'Bob', 'agent')
 	assert.equal(joinedBob.existing, false)
 	assert.notEqual(joinedBob.run.runId, joinedAlice.run.runId)
 	assert.equal(joinedBob.run.identity, 'Bob')
