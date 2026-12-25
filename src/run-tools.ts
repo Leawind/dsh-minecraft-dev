@@ -345,7 +345,7 @@ export function registerRunTools(ctx: Context, defaultWorkspace: string | undefi
 					type: 'string',
 					enum: ['window', 'title', 'loading-world', 'in-world', 'ready', 'connected'],
 					description:
-						'start: wait for phase (connected/in-world = in world; ready = server up); with environment, server ready, or client when identity is given.',
+						'start: window = window created; title = main menu; loading-world = loading save/server; connected/in-world = player in world; ready = server up. Omit to return after launch.',
 				},
 				timeout: {
 					type: 'number',
