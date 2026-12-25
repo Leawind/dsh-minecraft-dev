@@ -4,7 +4,8 @@
  * directly under `.dsh/minecraft-dev/runs/<id>.json`; this tool never guesses a
  * task or a class directory and never edits configs. A start injects JDWP
  * through a Gradle init script so the redefinition tool can attach afterwards.
- * The work itself lives in `run-service.ts`, which the settings page calls too.
+ * The work itself lives in `run-service.ts` and `run-watch.ts`; the settings
+ * page calls the former too.
  */
 
 import path from 'node:path'
@@ -16,6 +17,7 @@ import {
 	readinessOf,
 	resolveRun,
 	runStateOf,
+	runView,
 	runViews,
 	startConfig,
 	stopConfig,
@@ -28,6 +30,7 @@ import type { RunRecord } from './run-state.ts'
 import { readEnvironment } from './environments.ts'
 import { environmentView, ensureEnvironmentServer, joinEnvironment, stopEnvironment } from './environment-service.ts'
 import type { Phase } from './readiness.ts'
+import { WATCH_PHASES, registerRunWatches, watchJobRegistry, watchTargetsOf } from './run-watch.ts'
 import { dataDir, usesIsolatedDesktop } from './runs.ts'
 import { captureWindow, chooseShotChannel, readCapture, type ShotChannel } from './capture.ts'
 import { rconCommand } from './rcon.ts'
@@ -256,20 +259,15 @@ export function registerRunTools(ctx: Context, defaultWorkspace: string | undefi
 		defineTool({
 			name: 'mc_run',
 			description: [
-				"A workspace's run configs and game processes. Configs: `.dsh/minecraft-dev/runs/<id>.json` (stem = id; no id/workspace; relative paths), edited with file tools; it does not inspect the project (call `gradlew tasks`). The `minecraft-dev-tools` skill documents ConfigFile.",
-				'Environments: `.dsh/minecraft-dev/environments/<id>.json` = { server?, client?, address? }. start environment ensures its server; add identity joins a client; stop environment or one identity; status inspects. Environment launches override quickPlay/--username and the server port.',
-				'start may repeat for concurrent instances; target one by its run id (id picks the newest running).',
-				"world: reuse if present; `from` copies; else the target's dedicated server (serverTask, serverGameDir) generates/caches it.",
-				'status.outcome: running | ready | incomplete | failed | completed.',
-				"exec: run/id targets that run's game JVM (or pid, not both); JDK Attach API, no JDWP, no restart. RunContext: game(), gameClassLoader(), log(line). Returns value, stack trace, diagnostics, or failed step: target | agent | attach | channel | server | compile | command | exec | timeout.",
-				'shot returns the image; see channel.',
+				"A workspace's Minecraft run configs and game processes. Configs: `.dsh/minecraft-dev/runs/<id>.json` (file stem = id), edited with file tools; this tool never inspects the project (call `gradlew tasks`). Environments: `.dsh/minecraft-dev/environments/<id>.json` (server/client/address); start/identity/stop/status manage them. `start` repeats; target a run by id.",
+				'status.outcome: running | ready | incomplete | failed | completed. `exec` attaches via JDK Attach; `shot` returns an image. `watch` starts async phase jobs and returns immediately; `wait` blocks for one phase. ConfigFile, EnvironmentFile, RunContext and phases: `minecraft-dev-tools` skill.',
 			].join(String.fromCharCode(10)),
 			parameters: {
 				action: {
 					type: 'string',
 					required: true,
-					enum: ['start', 'stop', 'status', 'logs', 'shot', 'cmd', 'exec'],
-					description: 'Read: status/logs/shot/cmd/exec. Run: start/stop.',
+					enum: ['start', 'stop', 'status', 'logs', 'shot', 'cmd', 'exec', 'watch'],
+					description: 'Read: status/logs/shot/cmd/exec. Run: start/stop. Async: watch.',
 				},
 				workspace: {
 					type: 'string',
@@ -347,9 +345,15 @@ export function registerRunTools(ctx: Context, defaultWorkspace: string | undefi
 					description:
 						'start: window = window created; title = main menu; loading-world = loading save/server; connected/in-world = player in world; ready = server up. Omit to return after launch.',
 				},
+				phases: {
+					type: 'array',
+					items: { type: 'string', enum: [...WATCH_PHASES] },
+					description:
+						'watch: phases, one background job each; client window/title/loading-world/in-world (connected alias); server ready.',
+				},
 				timeout: {
 					type: 'number',
-					description: 'start with wait: seconds (240). exec / shot: deadline (30, max 600).',
+					description: 'wait: seconds (240); watch: seconds per phase (240); exec / shot: deadline (30, max 600).',
 				},
 			},
 			isConcurrencySafe: () => false,
@@ -359,7 +363,7 @@ export function registerRunTools(ctx: Context, defaultWorkspace: string | undefi
 					const lines = [`${value.action} · ${value.workspace}`]
 					if (value.run) {
 						lines.push(
-							`  started ${value.run.run_id} · pid ${value.run.pid}${value.run.jdwp_port ? ` · JDWP ${value.run.jdwp_port}` : ''}`,
+							`  ${value.action === 'watch' ? 'watching' : 'started'} ${value.run.run_id} · pid ${value.run.pid}${value.run.jdwp_port ? ` · JDWP ${value.run.jdwp_port}` : ''}`,
 						)
 						lines.push(`  log: ${value.run.log_path}`)
 					}
@@ -452,6 +456,12 @@ export function registerRunTools(ctx: Context, defaultWorkspace: string | undefi
 				}
 				if (!path.isAbsolute(workspace)) throw new Error('workspace must be an absolute path')
 				const action = String(args.action)
+				if (action !== 'watch' && args.phases !== undefined) {
+					throw new Error('phases applies only to watch; call start without wait, then watch')
+				}
+				if (action === 'watch' && args.wait !== undefined) {
+					throw new Error('watch uses phases, not wait')
+				}
 				const notes: string[] = []
 				const environmentId =
 					typeof args.environment === 'string' && args.environment.trim() !== '' ? args.environment.trim() : undefined
@@ -491,6 +501,48 @@ export function registerRunTools(ctx: Context, defaultWorkspace: string | undefi
 						}
 					}
 					return { action, workspace, runs: states.map(runRowOf), notes }
+				}
+
+				if (action === 'watch') {
+					const target = {
+						...(typeof args.run === 'string' && args.run !== '' ? { run: args.run } : {}),
+						...(typeof args.id === 'string' && args.id !== '' ? { id: args.id } : {}),
+					}
+					if (target.run === undefined && target.id === undefined) {
+						throw new Error('watch requires run or id of an existing run')
+					}
+					const record = resolveRun(workspace, target)
+					if (record === undefined) throw new Error('no matching run: pass run, or the id of a started config')
+					if (!Array.isArray(args.phases) || args.phases.length === 0) {
+						throw new Error('phases is required for watch')
+					}
+					const targets = watchTargetsOf(record.kind, args.phases)
+					const owner = exec.agent?.id
+					if (owner === undefined) {
+						throw new Error('watch requires a calling agent: phase notifications are delivered as background jobs')
+					}
+					const registry = watchJobRegistry(ctx)
+					if (registry === undefined) {
+						throw new Error('watch requires the DSH background job runtime (dsh-jobs-local and dsh-tool-jobs)')
+					}
+					const toolCall =
+						typeof exec.callId === 'string' &&
+						exec.callId !== '' &&
+						typeof exec.rootCallId === 'string' &&
+						exec.rootCallId !== ''
+							? { callId: exec.callId, rootCallId: exec.rootCallId }
+							: undefined
+					const watches = registerRunWatches({
+						registry,
+						owner,
+						...(toolCall === undefined ? {} : { toolCall }),
+						record,
+						targets,
+						timeoutMs: seconds * 1000,
+					})
+					for (const watch of watches) notes.push(`阶段 ${watch.phase}：后台任务 ${watch.jobId}`)
+					notes.push('阶段到达、超时或进程结束时会通过后台任务通知；可用 job_kill 取消。')
+					return { action, workspace, run: startedRun(runView(record)), notes }
 				}
 
 				if (action === 'start' && environmentId !== undefined) {

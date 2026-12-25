@@ -13,6 +13,7 @@ import { randomBytes } from 'node:crypto'
 import { createWriteStream } from 'node:fs'
 import { access, appendFile, readFile, mkdir, readdir, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import {
 	LOADER_CONFIG_FILES,
@@ -681,14 +682,24 @@ export async function runStateOf(record: RunRecord, wanted?: Phase): Promise<Run
  * @param record - the run to watch.
  * @param wanted - the phase to wait for.
  * @param timeoutMs - how long to wait before reporting `incomplete`.
+ * @param signal - optional cancellation; an aborted wait throws.
  */
-export async function waitForPhase(record: RunRecord, wanted: Phase, timeoutMs: number): Promise<RunState> {
+export async function waitForPhase(
+	record: RunRecord,
+	wanted: Phase,
+	timeoutMs: number,
+	signal?: AbortSignal,
+): Promise<RunState> {
 	const deadline = Date.now() + timeoutMs
 	for (;;) {
+		signal?.throwIfAborted()
 		const state = await runStateOf(record, wanted)
+		signal?.throwIfAborted()
 		if (state.outcome !== 'running') return state
-		if (Date.now() >= deadline) return state
-		await new Promise((resolve) => setTimeout(resolve, 400))
+		const remaining = deadline - Date.now()
+		if (remaining <= 0) return state
+		const pause = Math.min(400, remaining)
+		await (signal === undefined ? sleep(pause) : sleep(pause, undefined, { signal }))
 	}
 }
 
