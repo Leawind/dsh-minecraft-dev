@@ -34,13 +34,14 @@ import {
 	stopEnvironment,
 } from './environment-service.ts'
 import { WATCH_PHASES, registerRunWatches, watchJobRegistry, watchTargetsOf } from './run-watch.ts'
-import { dataDir, usesIsolatedDesktop } from './runs.ts'
+import { dataDir, isWindowDimension, usesIsolatedDesktop } from './runs.ts'
 import { captureWindow, chooseShotChannel, readCapture, type ShotChannel } from './capture.ts'
 import { rconCommand } from './rcon.ts'
 import { execInGame, commandInGame } from './exec-service.ts'
 import { tailOf } from './exec.ts'
 import type { ToolGate } from './activation.ts'
 import { captureInGame } from './game-shot.ts'
+import { resizeClientWindow } from './game-window.ts'
 import { attachShotImage, prepareShotImage } from './shot-image.ts'
 
 const schema = <T extends ValueSchemaSpec>(spec: T): T => spec
@@ -105,6 +106,30 @@ function startedRun(run: Awaited<ReturnType<typeof startConfig>>) {
 		...(run.origin === undefined ? {} : { origin: run.origin }),
 		...(run.jdwpPort === undefined ? {} : { jdwp_port: run.jdwpPort }),
 	}
+}
+
+/** Resolve the run a `run` or config `id` target names, with their distinct errors. */
+function targetRunOf(
+	workspace: string,
+	args: Record<string, unknown>,
+	action: 'exec' | 'resize',
+): RunRecord | undefined {
+	const runId = typeof args.run === 'string' && args.run !== '' ? args.run : ''
+	const configId = typeof args.id === 'string' && args.id !== '' ? args.id : ''
+	const record =
+		runId !== ''
+			? resolveRun(workspace, { run: runId })
+			: configId !== ''
+				? resolveRun(workspace, { id: configId })
+				: undefined
+	if (runId !== '' && record === undefined) throw new Error(`no run with id "${runId}"`)
+	if (configId !== '' && record === undefined) {
+		throw new Error(`no run with config id "${configId}" in ${workspace}`)
+	}
+	if (record !== undefined && action === 'resize' && record.kind === 'server') {
+		throw new Error('resize requires a client run')
+	}
+	return record
 }
 
 const OUTPUT_SCHEMA = schema({
@@ -235,14 +260,14 @@ export function registerRunTools(ctx: Context, defaultWorkspace: string | undefi
 			name: 'mc_run',
 			description: [
 				"A workspace's Minecraft run configs and game processes. Configs: `.dsh/minecraft-dev/runs/<id>.json` (file stem = id), edited with file tools; this tool never inspects the project (call `gradlew tasks`). Environments: `.dsh/minecraft-dev/environments/<id>.json` (server/client/address); start/identity/stop/status manage them. `start` repeats; target a run by id.",
-				'status.outcome: running | ready | incomplete | failed | completed. `exec` attaches via JDK Attach; `shot` returns an image. `start` returns immediately; `watch` starts async phase jobs and notifies when a phase is reached. ConfigFile, EnvironmentFile, RunContext and phases: `minecraft-dev-tools` skill.',
+				'status.outcome: running | ready | incomplete | failed | completed. `exec` attaches via JDK Attach; `resize` changes a running client window; `shot` returns an image. `start` returns immediately; `watch` starts async phase jobs and notifies when a phase is reached. ConfigFile, EnvironmentFile, RunContext and phases: `minecraft-dev-tools` skill.',
 			].join(String.fromCharCode(10)),
 			parameters: {
 				action: {
 					type: 'string',
 					required: true,
-					enum: ['start', 'stop', 'status', 'logs', 'shot', 'cmd', 'exec', 'watch'],
-					description: 'Read: status/logs/shot/cmd/exec. Run: start/stop. Async: watch.',
+					enum: ['start', 'stop', 'status', 'logs', 'shot', 'cmd', 'exec', 'resize', 'watch'],
+					description: 'Read: status/logs/shot/cmd/exec. Run: start/stop. Async: watch. Window: resize.',
 				},
 				workspace: {
 					type: 'string',
@@ -262,7 +287,15 @@ export function registerRunTools(ctx: Context, defaultWorkspace: string | undefi
 				},
 				pid: {
 					type: 'number',
-					description: 'exec: target game JVM. shot: a process whose window or JVM to capture.',
+					description: 'exec/resize: target game JVM. shot: a process whose window or JVM to capture.',
+				},
+				width: {
+					type: 'integer',
+					description: 'resize: client window width in pixels.',
+				},
+				height: {
+					type: 'integer',
+					description: 'resize: client window height in pixels.',
 				},
 				channel: {
 					type: 'string',
@@ -322,7 +355,7 @@ export function registerRunTools(ctx: Context, defaultWorkspace: string | undefi
 				},
 				timeout: {
 					type: 'number',
-					description: 'watch: seconds per phase (240); exec / cmd / shot: deadline (30, max 600).',
+					description: 'watch: seconds per phase (240); exec / cmd / shot / resize: deadline (30, max 600).',
 				},
 			},
 			isConcurrencySafe: () => false,
@@ -798,20 +831,36 @@ export function registerRunTools(ctx: Context, defaultWorkspace: string | undefi
 						notes,
 					}
 				}
+				if (action === 'resize') {
+					const width = Number(args.width)
+					const height = Number(args.height)
+					if (!isWindowDimension(width) || !isWindowDimension(height)) {
+						throw new Error('resize requires positive integer width and height')
+					}
+					const record = targetRunOf(workspace, args, 'resize')
+					const pid = Number.isFinite(args.pid) ? Number(args.pid) : undefined
+					if (record !== undefined && pid !== undefined) {
+						throw new Error('pass either run/id or pid for resize, not both')
+					}
+					const seconds = Math.min(Math.max(Number.isFinite(args.timeout) ? Number(args.timeout) : 30, 1), 600)
+					const resized = await resizeClientWindow({
+						workspace: record?.workspace ?? workspace,
+						...(pid === undefined ? {} : { pid }),
+						...(pid === undefined && record?.jdwpPort !== undefined ? { jdwpPort: record.jdwpPort } : {}),
+						ownWorkspace: record !== undefined,
+						width,
+						height,
+						timeoutSeconds: seconds,
+						signal: exec.signal,
+					})
+					notes.push(`客户端窗口已调整为 ${resized.width}x${resized.height}（pid ${resized.pid}）：${resized.detail}`)
+					return { action, workspace, notes }
+				}
+
 				if (action === 'exec') {
 					const code = typeof args.code === 'string' ? args.code : ''
 					if (code.trim() === '') throw new Error('code is required for exec: pass the Java statements to run')
-					const runId = typeof args.run === 'string' && args.run !== '' ? args.run : ''
-					const configId = typeof args.id === 'string' && args.id !== '' ? args.id : ''
-					const record =
-						runId !== ''
-							? resolveRun(workspace, { run: runId })
-							: configId !== ''
-								? resolveRun(workspace, { id: configId })
-								: undefined
-					if (runId !== '' && record === undefined) throw new Error(`no run with id "${runId}"`)
-					if (configId !== '' && record === undefined)
-						throw new Error(`no run with config id "${configId}" in ${workspace}`)
+					const record = targetRunOf(workspace, args, 'exec')
 					const side = args.side === 'client' || args.side === 'server' ? args.side : undefined
 					const pid = Number.isFinite(args.pid) ? Number(args.pid) : undefined
 					if (record !== undefined && pid !== undefined) throw new Error('pass either run/id or pid for exec, not both')

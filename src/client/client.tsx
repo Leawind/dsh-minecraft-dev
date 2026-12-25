@@ -104,6 +104,8 @@ interface ConfigView {
 	isolatedDesktop: boolean
 	/** false keeps Minecraft's own title; a string is the bracket name */
 	windowTitle?: string | boolean
+	windowWidth?: number
+	windowHeight?: number
 	/** fields the form does not edit, kept so a save does not drop them */
 	carried?: Record<string, unknown>
 	running: boolean
@@ -166,6 +168,8 @@ interface Draft {
 	isolatedDesktop: boolean
 	windowTitle: boolean
 	windowTitleName: string
+	windowWidth: string
+	windowHeight: string
 	/** The id the edited configuration had on disk; null for a new one. */
 	originalId: string | null
 	/** settings this form has no control for, written back untouched */
@@ -318,6 +322,12 @@ const DICT = {
 			'仅客户端生效：显示为“[名称] 分支名 配置id”。联机客户端没填名称时使用玩家身份。Windows 由插件改写窗口标题；独立桌面不生效。',
 		'editor.windowTitleName': '自定义名称',
 		'editor.windowTitlePlaceholder': '可选；留空时只显示分支名和配置 id',
+		'editor.windowSize': '窗口大小',
+		'editor.windowSizeHint': '仅客户端：宽高都填或都留空；运行中可用 mc_run resize 调整窗口。',
+		'editor.windowWidth': '窗口宽度（像素）',
+		'editor.windowHeight': '窗口高度（像素）',
+		'editor.windowWidthPlaceholder': '宽 (px)',
+		'editor.windowHeightPlaceholder': '高 (px)',
 		'delete.title': '删除启动配置',
 		'delete.confirm': '将删除 {path}，此操作无法撤销。',
 		'logs.empty': '没有输出',
@@ -416,6 +426,13 @@ const DICT = {
 			'Clients only. The title is "[name] branch configId"; an environment client without a name uses its player identity. Windows retitles the window; isolated desktops are not supported.',
 		'editor.windowTitleName': 'Custom name',
 		'editor.windowTitlePlaceholder': 'Optional; leave blank for just branch and config id',
+		'editor.windowSize': 'Window size',
+		'editor.windowSizeHint':
+			'Clients only: set both dimensions or leave both blank. Use mc_run resize to change a running window.',
+		'editor.windowWidth': 'Window width in pixels',
+		'editor.windowHeight': 'Window height in pixels',
+		'editor.windowWidthPlaceholder': 'Width (px)',
+		'editor.windowHeightPlaceholder': 'Height (px)',
 		'delete.title': 'Delete run configuration',
 		'delete.confirm': 'This deletes {path} and cannot be undone.',
 		'logs.empty': 'No output',
@@ -696,6 +713,8 @@ function emptyDraft(workspace: string): Draft {
 		isolatedDesktop: false,
 		windowTitle: true,
 		windowTitleName: '',
+		windowWidth: '',
+		windowHeight: '',
 		originalId: null,
 		carried: {},
 	}
@@ -717,6 +736,8 @@ function draftOf(config: ConfigView, workspace: string): Draft {
 		isolatedDesktop: config.isolatedDesktop,
 		windowTitle: config.windowTitle !== false,
 		windowTitleName: typeof config.windowTitle === 'string' ? config.windowTitle : '',
+		windowWidth: config.windowWidth === undefined ? '' : String(config.windowWidth),
+		windowHeight: config.windowHeight === undefined ? '' : String(config.windowHeight),
 		originalId: config.id,
 		carried: config.carried ?? {},
 	}
@@ -747,6 +768,8 @@ function draftConfig(draft: Draft): Record<string, unknown> {
 				? {}
 				: { windowTitle: draft.windowTitleName.trim() }
 			: { windowTitle: false }),
+		...(draft.windowWidth.trim() === '' ? {} : { windowWidth: Number(draft.windowWidth) }),
+		...(draft.windowHeight.trim() === '' ? {} : { windowHeight: Number(draft.windowHeight) }),
 		...(classes.length === 0 ? {} : { classes }),
 	}
 }
@@ -1831,6 +1854,8 @@ function isDirty(draft: Draft, configs: readonly ConfigView[]): boolean {
 			draft.command !== '' ||
 			draft.args !== '' ||
 			draft.env !== '' ||
+			draft.windowWidth !== '' ||
+			draft.windowHeight !== '' ||
 			draft.classes !== ''
 		)
 	}
@@ -2399,6 +2424,39 @@ function ConfigEditor({
 							/>
 						</div>
 					) : null}
+					<div className="mcd-field">
+						<span className="mcd-field-label">{t('editor.windowSize')}</span>
+						<div className="mcd-inline">
+							<Input
+								id="mcd-window-width"
+								className="mcd-port"
+								inputMode="numeric"
+								aria-label={t('editor.windowWidth')}
+								placeholder={t('editor.windowWidthPlaceholder')}
+								value={draft.windowWidth}
+								onChange={(event: React.ChangeEvent<HTMLInputElement>) =>
+									onPatch({ windowWidth: event.target.value.replace(/[^0-9]/g, '') })
+								}
+							/>
+							<span aria-hidden="true">×</span>
+							<Input
+								id="mcd-window-height"
+								className="mcd-port"
+								inputMode="numeric"
+								aria-label={t('editor.windowHeight')}
+								placeholder={t('editor.windowHeightPlaceholder')}
+								value={draft.windowHeight}
+								onChange={(event: React.ChangeEvent<HTMLInputElement>) =>
+									onPatch({ windowHeight: event.target.value.replace(/[^0-9]/g, '') })
+								}
+							/>
+							<Tooltip label={t('editor.windowSizeHint')} side="bottom">
+								<span className="mcd-hint" aria-label={t('editor.windowSizeHint')}>
+									<IconInfoOutlineRegular size={14} />
+								</span>
+							</Tooltip>
+						</div>
+					</div>
 					<div className="mcd-field">
 						<span className="mcd-field-label">{t('editor.isolatedDesktop')}</span>
 						<div className="mcd-inline">

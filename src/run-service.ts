@@ -39,6 +39,7 @@ import { deleteConfig, readConfig, readConfigs, renameConfig, saveConfig } from 
 import {
 	DEFAULT_JDWP_PORT,
 	classDirsOf,
+	configKind,
 	initScriptFor,
 	initScriptPathOf,
 	cmdCommandLine,
@@ -633,13 +634,6 @@ export async function sendRunCommand(
 
 /** How much of a log a status read looks at; a crash happens at the end anyway. */
 const READINESS_BYTES = 512 * 1024
-
-/** Whether a configuration runs a dedicated server. */
-export function configKind(config: RunConfig): 'client' | 'server' {
-	if (config.kind !== undefined) return config.kind
-	const name = config.task ?? config.command ?? ''
-	return /(^|:)(run)?server($|:)/i.test(name) || /\bserver\b/i.test(name) ? 'server' : 'client'
-}
 
 /** Where one run is, folded from its log. An unreadable log is simply empty. */
 export async function readinessOf(record: RunRecord): Promise<Readiness> {

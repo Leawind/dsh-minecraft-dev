@@ -56,6 +56,9 @@ export interface RunConfig {
 	 * Minecraft's own title alone.
 	 */
 	windowTitle?: string | boolean
+	/** Client window size in screen pixels; both dimensions or neither. */
+	windowWidth?: number
+	windowHeight?: number
 }
 
 /**
@@ -63,6 +66,21 @@ export interface RunConfig {
  * its workspace is the directory holding the file, so neither is written.
  */
 export type RunConfigFile = Omit<RunConfig, 'id' | 'workspace'>
+
+/** The largest window dimension the game receives as a Java int. */
+const MAX_WINDOW_DIMENSION = 2_147_483_647
+
+/** A window dimension is a positive Java int. */
+export function isWindowDimension(value: unknown): value is number {
+	return typeof value === 'number' && Number.isInteger(value) && value > 0 && value <= MAX_WINDOW_DIMENSION
+}
+
+/** Whether a configuration runs a dedicated server. */
+export function configKind(config: Pick<RunConfig, 'kind' | 'task' | 'command'>): 'client' | 'server' {
+	if (config.kind !== undefined) return config.kind
+	const name = config.task ?? config.command ?? ''
+	return /(^|:)(run)?server($|:)/i.test(name) || /\bserver\b/i.test(name) ? 'server' : 'client'
+}
 
 export const DEFAULT_JDWP_PORT = 5005
 
@@ -99,6 +117,8 @@ const CONFIG_FILE_FIELDS = new Set([
 	'isolatedDesktop',
 	'showLoadWarnings',
 	'windowTitle',
+	'windowWidth',
+	'windowHeight',
 ])
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -225,6 +245,31 @@ export function validateConfigFile(raw: unknown): { config?: RunConfigFile; erro
 		else return { error: 'windowTitle must be a string or boolean' }
 	}
 
+	let windowWidth: number | undefined
+	if (raw.windowWidth !== undefined) {
+		if (!isWindowDimension(raw.windowWidth)) return { error: 'windowWidth must be a positive integer' }
+		windowWidth = raw.windowWidth
+	}
+	let windowHeight: number | undefined
+	if (raw.windowHeight !== undefined) {
+		if (!isWindowDimension(raw.windowHeight)) return { error: 'windowHeight must be a positive integer' }
+		windowHeight = raw.windowHeight
+	}
+	if ((windowWidth === undefined) !== (windowHeight === undefined)) {
+		return { error: 'windowWidth and windowHeight must be set together' }
+	}
+	if (windowWidth !== undefined && windowHeight !== undefined) {
+		if (configKind({ kind, task: task.value, command: command.value }) === 'server') {
+			return { error: 'windowWidth/windowHeight apply only to client configurations' }
+		}
+		if (args.some((arg) => arg === '--width' || arg.startsWith('--width='))) {
+			return { error: 'use windowWidth/windowHeight or --width in args, not both' }
+		}
+		if (args.some((arg) => arg === '--height' || arg.startsWith('--height='))) {
+			return { error: 'use windowWidth/windowHeight or --height in args, not both' }
+		}
+	}
+
 	const quickPlay = validateQuickPlay(raw.quickPlay)
 	if (quickPlay.error !== undefined) return { error: quickPlay.error }
 	const world = validateWorld(raw.world)
@@ -264,6 +309,8 @@ export function validateConfigFile(raw: unknown): { config?: RunConfigFile; erro
 			...(serverGameDir.value ? { serverGameDir: serverGameDir.value } : {}),
 			...(showLoadWarnings.value === true ? { showLoadWarnings: true } : {}),
 			...(windowTitle === undefined ? {} : { windowTitle }),
+			...(windowWidth === undefined ? {} : { windowWidth }),
+			...(windowHeight === undefined ? {} : { windowHeight }),
 			...(gameDir.value ? { gameDir: gameDir.value } : {}),
 			...(quickPlay.quickPlay === undefined ? {} : { quickPlay: quickPlay.quickPlay }),
 			...(world.world === undefined ? {} : { world: world.world }),
@@ -350,9 +397,16 @@ export function quickPlayDelivery(config: RunConfig): 'args' | 'init-script' {
 	return config.quickPlay?.via ?? 'init-script'
 }
 
-/** Every program argument a run hands its game: quick play first, then the configuration's own. */
+/** The client's initial window flags, when both dimensions are configured. */
+export function windowSizeArgs(config: RunConfig): string[] {
+	if (config.windowWidth === undefined || config.windowHeight === undefined) return []
+	if (configKind(config) === 'server') return []
+	return ['--width', String(config.windowWidth), '--height', String(config.windowHeight)]
+}
+
+/** Every program argument a run hands its game: quick play, window size, then the configuration's own. */
 export function allProgramArgs(config: RunConfig): string[] {
-	return [...quickPlayArgs(config.quickPlay), ...(config.args ?? [])]
+	return [...quickPlayArgs(config.quickPlay), ...windowSizeArgs(config), ...(config.args ?? [])]
 }
 
 /**
@@ -425,7 +479,11 @@ export function initScriptFor(config: RunConfig, extra: { jvmArgs?: readonly str
 	const programArgs =
 		quickPlayDelivery(config) === 'args'
 			? []
-			: [...(config.kind === 'server' ? [] : quickPlayArgs(config.quickPlay)), ...(config.args ?? [])]
+			: [
+					...(config.kind === 'server' ? [] : quickPlayArgs(config.quickPlay)),
+					...windowSizeArgs(config),
+					...(config.args ?? []),
+				]
 	return runInitScript({
 		task: config.task,
 		...(config.debug === true ? { jdwpPort: config.jdwpPort ?? DEFAULT_JDWP_PORT } : {}),
@@ -443,7 +501,7 @@ export function initScriptPathOf(configId: string, variant?: string): string {
 export function launchFor(config: RunConfig, wrapper: string, initScript?: string): Launch {
 	if (config.command) {
 		const parts = config.command.split(/\s+/)
-		return { file: parts[0], args: [...parts.slice(1), ...(config.args ?? [])] }
+		return { file: parts[0], args: [...parts.slice(1), ...windowSizeArgs(config), ...(config.args ?? [])] }
 	}
 	const args = gradleArgs(config)
 	// Every Gradle run goes through the generated init script, so its JavaExec

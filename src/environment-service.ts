@@ -14,16 +14,8 @@ import {
 	type RunEnvironment,
 } from './environments.ts'
 import { activeRunOf, isAlive, listRuns, findRun } from './run-state.ts'
-import {
-	configKind,
-	findConfig,
-	runStateOf,
-	runView,
-	startConfig,
-	stopConfig,
-	waitForPhase,
-	type RunView,
-} from './run-service.ts'
+import { findConfig, runStateOf, runView, startConfig, stopConfig, waitForPhase, type RunView } from './run-service.ts'
+import { configKind } from './runs.ts'
 import type { RunOrigin } from './run-state.ts'
 
 /** One player identity in an environment and its newest client run, if any. */

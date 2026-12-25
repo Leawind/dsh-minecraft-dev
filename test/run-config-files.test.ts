@@ -225,7 +225,17 @@ test('mc_run starts a config by file stem even when a sibling file is invalid', 
 		{ enum?: string[] }
 	>
 	assert.equal('config' in properties, false)
-	assert.deepEqual(properties['action']?.enum, ['start', 'stop', 'status', 'logs', 'shot', 'cmd', 'exec', 'watch'])
+	assert.deepEqual(properties['action']?.enum, [
+		'start',
+		'stop',
+		'status',
+		'logs',
+		'shot',
+		'cmd',
+		'exec',
+		'resize',
+		'watch',
+	])
 
 	const started = (await runTool.execute({ action: 'start', workspace, id: 'good' }, {
 		signal: AbortSignal.timeout(30_000),

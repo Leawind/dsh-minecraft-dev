@@ -17,7 +17,6 @@ import path from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import {
 	activeRunWorkspaces,
-	configKind,
 	configStates,
 	forgetConfig,
 	readLogTail,
@@ -39,7 +38,7 @@ import {
 import { readEnvironment } from './environments.ts'
 import { discoverStores, type RunStore } from './run-store.ts'
 import { worktreePaths } from './worktrees.ts'
-import { DEFAULT_JDWP_PORT, type RunConfig } from './runs.ts'
+import { DEFAULT_JDWP_PORT, configKind, type RunConfig } from './runs.ts'
 import type { WorkspaceGroupRoot } from './workspace-group.ts'
 
 /** Document-relative path the page calls; see `src/client/client.tsx`. */
@@ -60,6 +59,9 @@ export interface ConfigView {
 	isolatedDesktop: boolean
 	/** false keeps Minecraft's own window title; a string is the bracket name */
 	windowTitle?: string | boolean
+	/** client window size, when these launch at a custom size */
+	windowWidth?: number
+	windowHeight?: number
 	/**
 	 * Fields the page does not edit. They travel with the view so that saving from
 	 * the form keeps them instead of dropping what the agent configured.
@@ -169,6 +171,8 @@ function configView(config: RunConfig, runs: RunView[]): ConfigView {
 		kind: configKind(config),
 		isolatedDesktop: config.isolatedDesktop === true,
 		...(config.windowTitle === undefined ? {} : { windowTitle: config.windowTitle }),
+		...(config.windowWidth === undefined ? {} : { windowWidth: config.windowWidth }),
+		...(config.windowHeight === undefined ? {} : { windowHeight: config.windowHeight }),
 		...(carriedFields(config) === undefined ? {} : { carried: carriedFields(config) }),
 		running: runs.some((entry) => entry.alive),
 		runs,
