@@ -73,6 +73,7 @@ interface StoreRow {
 	/** the checkout was deleted; its live runs are still shown */
 	readonly removed?: boolean
 	readonly configs: ConfigView[]
+	readonly environments?: EnvironmentView[]
 }
 
 interface RouteValue {
@@ -101,6 +102,8 @@ interface ConfigView {
 	classes: string[]
 	kind?: 'client' | 'server'
 	isolatedDesktop: boolean
+	/** false keeps Minecraft's own title; a string is the bracket name */
+	windowTitle?: string | boolean
 	/** fields the form does not edit, kept so a save does not drop them */
 	carried?: Record<string, unknown>
 	running: boolean
@@ -125,6 +128,25 @@ interface RunView {
 	startedAt: string
 	origin?: 'agent' | 'ui'
 	jdwpPort?: number
+	environmentId?: string
+	identity?: string
+}
+
+/** One player identity and its newest client run in an environment. */
+interface EnvironmentClientView {
+	identity: string
+	run?: RunView
+}
+
+/** A multiplayer environment as the Host projects it. */
+interface EnvironmentView {
+	id: string
+	description?: string
+	serverConfig?: string
+	clientConfig?: string
+	address?: string
+	server?: RunView
+	clients: EnvironmentClientView[]
 }
 
 /** The form's editable state; every field is a string until it is submitted. */
@@ -142,6 +164,8 @@ interface Draft {
 	jdwpPort: string
 	classes: string
 	isolatedDesktop: boolean
+	windowTitle: boolean
+	windowTitleName: string
 	/** The id the edited configuration had on disk; null for a new one. */
 	originalId: string | null
 	/** settings this form has no control for, written back untouched */
@@ -225,6 +249,19 @@ const DICT = {
 		'page.title': '启动配置',
 		'page.guide': '这个工作区的启动配置：启动、停止、看日志、编辑。',
 		'page.summary': '{configs} 个配置 · {running} 个运行中',
+		'environments.title': '联机环境',
+		'environments.start': '启动服务端',
+		'environments.stop': '停止环境',
+		'environments.join': '加入',
+		'environments.leave': '离开',
+		'environments.rejoin': '再次加入',
+		'environments.server': '服务端',
+		'environments.noServer': '没有服务端',
+		'environments.offline': '离线',
+		'environments.online': '在线',
+		'environments.identity': '玩家身份',
+		'environments.identityPlaceholder': '填写身份名：相同名字是同一玩家',
+		'environments.noPlayers': '还没有玩家加入',
 		'page.loading': '正在读取配置…',
 		'page.launcher': '启动配置',
 		'page.noWorkspace': '这个会话还不属于任何工作区',
@@ -276,6 +313,11 @@ const DICT = {
 		'editor.isolatedDesktop': '独立桌面',
 		'editor.isolatedDesktopHint':
 			'Windows：在单独的桌面启动，不遮挡当前桌面，窗口通道不可见；shot 自动选 game 通道。其他平台忽略。',
+		'editor.windowTitle': '窗口标题',
+		'editor.windowTitleHint':
+			'仅客户端生效：显示为“[名称] 分支名 配置id”。联机客户端没填名称时使用玩家身份。Windows 由插件改写窗口标题；独立桌面不生效。',
+		'editor.windowTitleName': '自定义名称',
+		'editor.windowTitlePlaceholder': '可选；留空时只显示分支名和配置 id',
 		'delete.title': '删除启动配置',
 		'delete.confirm': '将删除 {path}，此操作无法撤销。',
 		'logs.empty': '没有输出',
@@ -304,6 +346,19 @@ const DICT = {
 		'page.title': 'Run configurations',
 		'page.guide': "This workspace's run configurations: start, stop, read the log, edit.",
 		'page.summary': '{configs} configs · {running} running',
+		'environments.title': 'Multiplayer environments',
+		'environments.start': 'Start server',
+		'environments.stop': 'Stop environment',
+		'environments.join': 'Join',
+		'environments.leave': 'Leave',
+		'environments.rejoin': 'Join again',
+		'environments.server': 'Server',
+		'environments.noServer': 'No server',
+		'environments.offline': 'Offline',
+		'environments.online': 'Online',
+		'environments.identity': 'Player identity',
+		'environments.identityPlaceholder': 'Identity name: the same name is the same player',
+		'environments.noPlayers': 'No players have joined yet',
 		'page.loading': 'Loading configurations…',
 		'page.launcher': 'Run configurations',
 		'page.noWorkspace': 'This session does not belong to a workspace yet',
@@ -356,6 +411,11 @@ const DICT = {
 		'editor.isolatedDesktop': 'Isolated desktop',
 		'editor.isolatedDesktopHint':
 			'Windows: runs on a separate desktop so it does not cover the current one; window capture cannot see it, while shot picks the game channel automatically. Ignored on other platforms.',
+		'editor.windowTitle': 'Window title',
+		'editor.windowTitleHint':
+			'Clients only. The title is "[name] branch configId"; an environment client without a name uses its player identity. Windows retitles the window; isolated desktops are not supported.',
+		'editor.windowTitleName': 'Custom name',
+		'editor.windowTitlePlaceholder': 'Optional; leave blank for just branch and config id',
 		'delete.title': 'Delete run configuration',
 		'delete.confirm': 'This deletes {path} and cannot be undone.',
 		'logs.empty': 'No output',
@@ -499,9 +559,34 @@ const EDITOR_CSS = `
 .mcd-console-error { font-size: 11.5px; line-height: 1.45; color: var(--dsw-alias-state-error-primary); overflow-wrap: anywhere; }
 `
 
+/** Multiplayer environment cards, above the configuration tree. */
+const ENV_CSS = `
+.mcd-env-section { display: flex; flex-direction: column; gap: 6px; padding: 0 2px; }
+.mcd-env-section-title { padding: 0 4px; font-size: 11px; line-height: 16px; color: var(--dsw-alias-label-tertiary); }
+.mcd-env-card { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border: 1px solid var(--dsw-alias-border-l1); border-radius: var(--dsw-radius-md); background: var(--dsw-alias-bg-layer-1); }
+.mcd-env-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.mcd-env-title { display: flex; align-items: baseline; flex: 1 1 auto; min-width: 0; gap: 6px; flex-wrap: wrap; }
+.mcd-env-id { font-size: 12.5px; font-weight: 600; color: var(--dsw-alias-label-primary); overflow-wrap: anywhere; }
+.mcd-env-store { font-size: 10.5px; line-height: 16px; color: var(--dsw-alias-label-tertiary); }
+.mcd-env-address { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 10.5px; line-height: 16px; color: var(--dsw-alias-label-tertiary); }
+.mcd-env-desc { margin: -2px 0 0; font-size: 11.5px; line-height: 1.45; color: var(--dsw-alias-label-secondary); }
+.mcd-env-actions { display: flex; align-items: center; flex: 0 0 auto; gap: 2px; }
+.mcd-env-members { display: flex; flex-direction: column; gap: 1px; }
+.mcd-env-member { display: flex; align-items: center; gap: 6px; min-height: 24px; min-width: 0; }
+.mcd-env-member-name { flex: 0 0 auto; max-width: 55%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--dsw-alias-label-primary); }
+.mcd-env-member-name.is-server { color: var(--dsw-alias-label-secondary); }
+.mcd-env-member-detail { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10.5px; color: var(--dsw-alias-label-tertiary); font-variant-numeric: tabular-nums; }
+.mcd-env-member-action { flex: 0 0 auto; margin-left: auto; }
+.mcd-env-empty { font-size: 11.5px; line-height: 1.45; color: var(--dsw-alias-label-tertiary); }
+.mcd-env-join { display: flex; align-items: center; gap: 4px; }
+.mcd-env-join .mcd-ui-input { flex: 1 1 auto; min-width: 0; }
+.mcd-env-join .mcd-ui-button { flex: 0 0 auto; }
+`
+
 /** Page layout plus the controls' own styles, injected together. */
 const CSS = `${UI_CSS}
 ${PAGE_CSS}
+${ENV_CSS}
 ${EDITOR_CSS}`
 
 /** What kind of process a configuration runs, including views from an older Host. */
@@ -609,6 +694,8 @@ function emptyDraft(workspace: string): Draft {
 		jdwpPort: '5005',
 		classes: '',
 		isolatedDesktop: false,
+		windowTitle: true,
+		windowTitleName: '',
 		originalId: null,
 		carried: {},
 	}
@@ -628,6 +715,8 @@ function draftOf(config: ConfigView, workspace: string): Draft {
 		jdwpPort: String(config.jdwpPort),
 		classes: config.classes.join('\n'),
 		isolatedDesktop: config.isolatedDesktop,
+		windowTitle: config.windowTitle !== false,
+		windowTitleName: typeof config.windowTitle === 'string' ? config.windowTitle : '',
 		originalId: config.id,
 		carried: config.carried ?? {},
 	}
@@ -653,6 +742,11 @@ function draftConfig(draft: Draft): Record<string, unknown> {
 		...(draft.debug ? { debug: true } : {}),
 		jdwpPort: Number.isInteger(port) && port > 0 && port < 65536 ? port : 5005,
 		...(draft.isolatedDesktop ? { isolatedDesktop: true } : {}),
+		...(draft.windowTitle
+			? draft.windowTitleName.trim() === ''
+				? {}
+				: { windowTitle: draft.windowTitleName.trim() }
+			: { windowTitle: false }),
 		...(classes.length === 0 ? {} : { classes }),
 	}
 }
@@ -900,7 +994,14 @@ function RunsPanel(props: { sessionId: string }): React.ReactNode {
 
 	// A running process changes state without anyone touching the page, so the
 	// tree re-reads itself while something is up.
-	const anyRunning = stores.some((row) => row.configs.some((config) => config.running))
+	const anyRunning = stores.some(
+		(row) =>
+			row.configs.some((config) => config.running) ||
+			(row.environments ?? []).some(
+				(environment) =>
+					environment.server?.alive === true || environment.clients.some((client) => client.run?.alive === true),
+			),
+	)
 	React.useEffect(() => {
 		if (!anyRunning || session === '') return
 		const timer = window.setInterval(() => void discover(session), POLL_MS)
@@ -962,6 +1063,39 @@ function RunsPanel(props: { sessionId: string }): React.ReactNode {
 			}
 		},
 		[mergeStore, session, t],
+	)
+
+	/** An environment action changes runs of several configs; re-read the tree. */
+	const environmentAction = React.useCallback(
+		async (workspace: string, body: Record<string, unknown>): Promise<boolean> => {
+			const value = await run(workspace, body, 'error.write')
+			if (value === undefined) return false
+			await discover(session)
+			return true
+		},
+		[discover, run, session],
+	)
+
+	const startEnvironment = React.useCallback(
+		(workspace: string, environment: EnvironmentView): Promise<boolean> =>
+			environmentAction(workspace, { action: 'environment-start', environment: environment.id }),
+		[environmentAction],
+	)
+
+	const joinEnvironment = React.useCallback(
+		(workspace: string, environment: EnvironmentView, identity: string): Promise<boolean> =>
+			environmentAction(workspace, { action: 'environment-join', environment: environment.id, identity }),
+		[environmentAction],
+	)
+
+	const stopEnvironment = React.useCallback(
+		(workspace: string, environment: EnvironmentView, identity?: string): Promise<boolean> =>
+			environmentAction(workspace, {
+				action: 'environment-stop',
+				environment: environment.id,
+				...(identity === undefined ? {} : { identity }),
+			}),
+		[environmentAction],
 	)
 
 	const openLogs = React.useCallback((config: ConfigView, workspace: string, runId?: string): void => {
@@ -1110,6 +1244,13 @@ function RunsPanel(props: { sessionId: string }): React.ReactNode {
 			sum + row.configs.reduce((count, config) => count + runsOfConfig(config).filter((run) => run.alive).length, 0),
 		0,
 	)
+	const environmentEntries = stores.flatMap((row) =>
+		(row.environments ?? []).map((environment) => ({
+			environment,
+			workspace: row.workspace,
+			storeTitle: row.title,
+		})),
+	)
 	const filterActive = filter !== 'all'
 	let treeStores = stores.flatMap((row) => {
 		if (!filterActive) return [row]
@@ -1189,6 +1330,15 @@ function RunsPanel(props: { sessionId: string }): React.ReactNode {
 							{error}
 						</div>
 					)}
+
+					<EnvironmentPanel
+						entries={environmentEntries}
+						busy={busy}
+						t={t}
+						onStart={startEnvironment}
+						onJoin={joinEnvironment}
+						onStop={stopEnvironment}
+					/>
 
 					{status === 'loading' && configCount === 0 ? <div className="mcd-empty">{t('page.loading')}</div> : null}
 
@@ -1779,6 +1929,184 @@ function ConfigRow({
 	)
 }
 
+/** One environment with a server and its roster of player identities. */
+function EnvironmentCard({
+	environment,
+	workspace,
+	storeTitle,
+	busy,
+	t,
+	onStart,
+	onJoin,
+	onStop,
+}: {
+	environment: EnvironmentView
+	workspace: string
+	storeTitle: string
+	busy: boolean
+	t: Translate
+	onStart: (workspace: string, environment: EnvironmentView) => Promise<boolean>
+	onJoin: (workspace: string, environment: EnvironmentView, identity: string) => Promise<boolean>
+	onStop: (workspace: string, environment: EnvironmentView, identity?: string) => Promise<boolean>
+}): React.ReactNode {
+	const [identity, setIdentity] = React.useState('')
+	const server = environment.server
+	const liveClients = environment.clients.filter((client) => client.run?.alive === true)
+	const liveCount = (server?.alive === true ? 1 : 0) + liveClients.length
+
+	const submit = (event: React.FormEvent<HTMLFormElement>): void => {
+		event.preventDefault()
+		const name = identity.trim()
+		if (name === '' || busy) return
+		void onJoin(workspace, environment, name).then((ok) => {
+			if (ok) setIdentity('')
+		})
+	}
+
+	return (
+		<div className="mcd-env-card">
+			<div className="mcd-env-head">
+				<div className="mcd-env-title">
+					<span className="mcd-env-id">{environment.id}</span>
+					{storeTitle === '' ? null : <span className="mcd-env-store">{storeTitle}</span>}
+					{environment.address === undefined ? null : <span className="mcd-env-address">{environment.address}</span>}
+				</div>
+				<div className="mcd-env-actions">
+					{environment.serverConfig !== undefined && server?.alive !== true ? (
+						<Button
+							variant="outline"
+							size="sm"
+							icon={<IconPlayOutlineRegular size={12} />}
+							disabled={busy}
+							onClick={() => void onStart(workspace, environment)}
+						>
+							{t('environments.start')}
+						</Button>
+					) : null}
+					{liveCount > 0 ? (
+						<Button
+							variant="ghost"
+							size="sm"
+							icon={<IconStopFillRegular size={12} />}
+							disabled={busy}
+							onClick={() => void onStop(workspace, environment)}
+						>
+							{t('environments.stop')}
+						</Button>
+					) : null}
+				</div>
+			</div>
+			{environment.description === undefined ? null : <p className="mcd-env-desc">{environment.description}</p>}
+			<div className="mcd-env-members">
+				<div className="mcd-env-member">
+					<StateDot state={server?.alive === true ? 'ongoing' : 'idle'} size={10} />
+					<span className="mcd-env-member-name is-server">{t('environments.server')}</span>
+					<span className="mcd-env-member-detail">
+						{environment.serverConfig === undefined
+							? t('environments.noServer')
+							: server?.alive === true
+								? `pid ${server.pid}`
+								: t('environments.offline')}
+					</span>
+				</div>
+				{environment.clientConfig === undefined ? null : environment.clients.length === 0 ? (
+					<div className="mcd-env-empty">{t('environments.noPlayers')}</div>
+				) : (
+					environment.clients.map((client) => {
+						const run = client.run
+						const alive = run?.alive === true
+						return (
+							<div className="mcd-env-member" key={client.identity}>
+								<StateDot state={alive ? 'ongoing' : 'idle'} size={10} />
+								<span className="mcd-env-member-name" title={client.identity}>
+									{client.identity}
+								</span>
+								<span className="mcd-env-member-detail">
+									{alive ? `${t('environments.online')} · pid ${run.pid}` : t('environments.offline')}
+								</span>
+								<span className="mcd-env-member-action">
+									{alive ? (
+										<Button
+											variant="ghost"
+											size="sm"
+											disabled={busy}
+											onClick={() => void onStop(workspace, environment, client.identity)}
+										>
+											{t('environments.leave')}
+										</Button>
+									) : (
+										<Button
+											variant="ghost"
+											size="sm"
+											disabled={busy}
+											onClick={() => void onJoin(workspace, environment, client.identity)}
+										>
+											{t('environments.rejoin')}
+										</Button>
+									)}
+								</span>
+							</div>
+						)
+					})
+				)}
+			</div>
+			{environment.clientConfig === undefined ? null : (
+				<form className="mcd-env-join" onSubmit={submit}>
+					<Input
+						value={identity}
+						onChange={(event) => setIdentity(event.target.value)}
+						placeholder={t('environments.identityPlaceholder')}
+						aria-label={t('environments.identity')}
+						disabled={busy}
+						spellCheck={false}
+						autoComplete="off"
+					/>
+					<Button variant="outline" size="sm" type="submit" disabled={busy || identity.trim() === ''}>
+						{t('environments.join')}
+					</Button>
+				</form>
+			)}
+		</div>
+	)
+}
+
+/** All environments in the workspace tree, above the configuration tree. */
+function EnvironmentPanel({
+	entries,
+	busy,
+	t,
+	onStart,
+	onJoin,
+	onStop,
+}: {
+	entries: Array<{ environment: EnvironmentView; workspace: string; storeTitle: string }>
+	busy: boolean
+	t: Translate
+	onStart: (workspace: string, environment: EnvironmentView) => Promise<boolean>
+	onJoin: (workspace: string, environment: EnvironmentView, identity: string) => Promise<boolean>
+	onStop: (workspace: string, environment: EnvironmentView, identity?: string) => Promise<boolean>
+}): React.ReactNode {
+	if (entries.length === 0) return null
+	return (
+		<section className="mcd-env-section" aria-label={t('environments.title')}>
+			<div className="mcd-env-section-title">{t('environments.title')}</div>
+			{entries.map(({ environment, workspace, storeTitle }) => (
+				<EnvironmentCard
+					key={`${workspace}:${environment.id}`}
+					environment={environment}
+					workspace={workspace}
+					storeTitle={storeTitle}
+					busy={busy}
+					t={t}
+					onStart={onStart}
+					onJoin={onJoin}
+					onStop={onStop}
+				/>
+			))}
+		</section>
+	)
+}
+
 /**
  * The workspace tree and the configurations it contains: every worktree
  * expands its own configuration rows, and path-only branches fold their
@@ -2040,6 +2368,37 @@ function ConfigEditor({
 							onChange={(event: React.ChangeEvent<HTMLTextAreaElement>) => onPatch({ env: event.target.value })}
 						/>
 					</div>
+					<div className="mcd-field">
+						<span className="mcd-field-label">{t('editor.windowTitle')}</span>
+						<div className="mcd-inline">
+							<Switch
+								checked={draft.windowTitle}
+								label={t('editor.windowTitle')}
+								onChange={(next: boolean) => onPatch({ windowTitle: next })}
+							/>
+							<Tooltip label={t('editor.windowTitleHint')} side="bottom">
+								<span className="mcd-hint" aria-label={t('editor.windowTitleHint')}>
+									<IconInfoOutlineRegular size={14} />
+								</span>
+							</Tooltip>
+						</div>
+					</div>
+					{draft.windowTitle ? (
+						<div className="mcd-field">
+							<label className="mcd-field-label" htmlFor="mcd-window-title">
+								{t('editor.windowTitleName')}
+							</label>
+							<Input
+								id="mcd-window-title"
+								aria-label={t('editor.windowTitleName')}
+								placeholder={t('editor.windowTitlePlaceholder')}
+								value={draft.windowTitleName}
+								onChange={(event: React.ChangeEvent<HTMLInputElement>) =>
+									onPatch({ windowTitleName: event.target.value })
+								}
+							/>
+						</div>
+					) : null}
 					<div className="mcd-field">
 						<span className="mcd-field-label">{t('editor.isolatedDesktop')}</span>
 						<div className="mcd-inline">

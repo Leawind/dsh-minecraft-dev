@@ -50,6 +50,12 @@ export interface RunConfig {
 	 * play cannot run behind it; a client run turns it off unless this is true.
 	 */
 	showLoadWarnings?: boolean
+	/**
+	 * Client window label. Absent or true labels it with the checkout branch and
+	 * configuration id; a string replaces the bracketed custom name; false leaves
+	 * Minecraft's own title alone.
+	 */
+	windowTitle?: string | boolean
 }
 
 /**
@@ -92,6 +98,7 @@ const CONFIG_FILE_FIELDS = new Set([
 	'offline',
 	'isolatedDesktop',
 	'showLoadWarnings',
+	'windowTitle',
 ])
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -211,6 +218,13 @@ export function validateConfigFile(raw: unknown): { config?: RunConfigFile; erro
 	const serverGameDir = stringField(raw.serverGameDir, 'serverGameDir')
 	if (serverGameDir.error !== undefined) return { error: serverGameDir.error }
 
+	let windowTitle: string | boolean | undefined
+	if (raw.windowTitle !== undefined) {
+		if (typeof raw.windowTitle === 'boolean') windowTitle = raw.windowTitle
+		else if (typeof raw.windowTitle === 'string') windowTitle = raw.windowTitle.trim()
+		else return { error: 'windowTitle must be a string or boolean' }
+	}
+
 	const quickPlay = validateQuickPlay(raw.quickPlay)
 	if (quickPlay.error !== undefined) return { error: quickPlay.error }
 	const world = validateWorld(raw.world)
@@ -249,6 +263,7 @@ export function validateConfigFile(raw: unknown): { config?: RunConfigFile; erro
 			...(serverTask.value ? { serverTask: serverTask.value } : {}),
 			...(serverGameDir.value ? { serverGameDir: serverGameDir.value } : {}),
 			...(showLoadWarnings.value === true ? { showLoadWarnings: true } : {}),
+			...(windowTitle === undefined ? {} : { windowTitle }),
 			...(gameDir.value ? { gameDir: gameDir.value } : {}),
 			...(quickPlay.quickPlay === undefined ? {} : { quickPlay: quickPlay.quickPlay }),
 			...(world.world === undefined ? {} : { world: world.world }),
@@ -399,7 +414,7 @@ export function cmdCommandLine(launch: Launch): string {
  * a world. They have to be injected inside the build — a Gradle run's own
  * command line belongs to Gradle.
  */
-export function initScriptFor(config: RunConfig): string | undefined {
+export function initScriptFor(config: RunConfig, extra: { jvmArgs?: readonly string[] } = {}): string | undefined {
 	// A raw command is not a Gradle JavaExec, so the Gradle init script never
 	// reaches its JVM.
 	if (config.command) return undefined
@@ -413,6 +428,7 @@ export function initScriptFor(config: RunConfig): string | undefined {
 	return runInitScript({
 		...(config.debug === true ? { jdwpPort: config.jdwpPort ?? DEFAULT_JDWP_PORT } : {}),
 		...(programArgs.length === 0 ? {} : { programArgs, taskFilter: config.kind === 'server' ? 'server' : 'client' }),
+		...(extra.jvmArgs === undefined || extra.jvmArgs.length === 0 ? {} : { extraJvmArgs: extra.jvmArgs }),
 	})
 }
 

@@ -131,6 +131,7 @@ export function runInitScript(options: {
 	jdwpPort?: number
 	programArgs?: readonly string[]
 	taskFilter?: string
+	extraJvmArgs?: readonly string[]
 }): string {
 	const lines = ['// Generated for one run by dsh-minecraft-dev; rewritten on every start.']
 	const programArgs = options.programArgs ?? []
@@ -139,6 +140,7 @@ export function runInitScript(options: {
 	// stdout is a pipe (and Gradle runs with --console=plain), the game's own
 	// logger would otherwise strip the ANSI styling before it reaches the log.
 	const conditions: string[] = [`        jvmArgs '-Dfabric.log.disableAnsi=false'`]
+	for (const arg of options.extraJvmArgs ?? []) conditions.push(`        jvmArgs ${quote(arg)}`)
 	if (options.jdwpPort !== undefined)
 		conditions.push(
 			`        jvmArgs '-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=127.0.0.1:${options.jdwpPort}'`,

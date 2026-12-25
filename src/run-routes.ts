@@ -28,6 +28,15 @@ import {
 	storeConfig,
 	type RunView,
 } from './run-service.ts'
+import {
+	ensureEnvironmentServer,
+	environmentView,
+	environmentViews,
+	joinEnvironment,
+	stopEnvironment,
+	type EnvironmentView,
+} from './environment-service.ts'
+import { readEnvironment } from './environments.ts'
 import { discoverStores, type RunStore } from './run-store.ts'
 import { worktreePaths } from './worktrees.ts'
 import { DEFAULT_JDWP_PORT, type RunConfig } from './runs.ts'
@@ -49,6 +58,8 @@ export interface ConfigView {
 	classes: string[]
 	kind: 'client' | 'server'
 	isolatedDesktop: boolean
+	/** false keeps Minecraft's own window title; a string is the bracket name */
+	windowTitle?: string | boolean
 	/**
 	 * Fields the page does not edit. They travel with the view so that saving from
 	 * the form keeps them instead of dropping what the agent configured.
@@ -67,6 +78,8 @@ export interface ConfigView {
 /** One store and the configurations it holds, as the page's tree shows it. */
 export interface StoreView extends RunStore {
 	configs: ConfigView[]
+	/** multiplayer environments defined by this checkout */
+	environments: EnvironmentView[]
 	/** path relative to the DSH Workspace group, or absolute when outside it */
 	groupRelative: string
 	/** the checkout directory is gone; its live runs remain viewable */
@@ -82,6 +95,8 @@ interface RunRouteValue {
 	stores?: StoreView[]
 	/** The DSH Workspace whose tree contains the Session; its path roots the page tree. */
 	workspaceRoot?: WorkspaceGroupRoot
+	/** One environment after a join/start/stop action. */
+	environment?: EnvironmentView
 	run?: RunView
 	logs?: { runId: string; lines: string[]; alive: boolean; kind: 'client' | 'server' }
 	command?: { runId: string; command: string; responses: string[] }
@@ -106,12 +121,26 @@ interface RunRouteRequest {
 	previousId?: unknown
 	id?: unknown
 	run?: unknown
+	environment?: unknown
+	identity?: unknown
 	lines?: unknown
 	command?: unknown
 }
 
 /** Everything the handler needs from the host; a test supplies its own. */
-const ACTIONS = ['list', 'stores', 'save', 'delete', 'start', 'stop', 'logs', 'command'] as const
+const ACTIONS = [
+	'list',
+	'stores',
+	'save',
+	'delete',
+	'start',
+	'stop',
+	'logs',
+	'command',
+	'environment-start',
+	'environment-join',
+	'environment-stop',
+] as const
 
 /** The parts of a configuration only the agent writes, kept verbatim for the page. */
 function carriedFields(config: RunConfig): Record<string, unknown> | undefined {
@@ -139,6 +168,7 @@ function configView(config: RunConfig, runs: RunView[]): ConfigView {
 		classes: config.classes ?? [],
 		kind: configKind(config),
 		isolatedDesktop: config.isolatedDesktop === true,
+		...(config.windowTitle === undefined ? {} : { windowTitle: config.windowTitle }),
 		...(carriedFields(config) === undefined ? {} : { carried: carriedFields(config) }),
 		running: runs.some((entry) => entry.alive),
 		runs,
@@ -254,11 +284,13 @@ async function dispatch(body: RunRouteRequest, deps: RunRouteDeps): Promise<RunR
 			stores: await Promise.all(
 				[...stores, ...extra.values()].map(async (store) => {
 					const configs = await configViews(store.workspace)
+					const environments = await environmentViews(store.workspace)
 					return {
 						...store,
 						count: configs.length,
 						groupRelative: groupRelativeOf(root.path, store),
 						configs,
+						environments,
 						...((await isDirectory(store.workspace)) ? {} : { removed: true }),
 					}
 				}),
@@ -311,6 +343,28 @@ async function dispatch(body: RunRouteRequest, deps: RunRouteDeps): Promise<RunR
 		if (!id) throw new Error('id is required for delete')
 		await forgetConfig(workspace, id)
 		return { configs: await configViews(workspace) }
+	}
+
+	if (action === 'environment-start' || action === 'environment-join' || action === 'environment-stop') {
+		const workspace = await workspaceOf(body, deps, true)
+		const id = typeof body.environment === 'string' ? body.environment.trim() : ''
+		if (!id) throw new Error('environment is required')
+		const environment = await readEnvironment(workspace, id)
+		if (environment === undefined) throw new Error(`no environment with id "${id}" in ${workspace}`)
+		if (action === 'environment-start') {
+			const ensured = await ensureEnvironmentServer(workspace, environment, 'ui')
+			if (ensured.server === undefined) throw new Error(`environment "${id}" has no server`)
+			return { environment: await environmentView(workspace, environment) }
+		}
+		if (action === 'environment-join') {
+			const identity = typeof body.identity === 'string' ? body.identity : ''
+			if (identity.trim() === '') throw new Error('identity is required to join an environment')
+			const joined = await joinEnvironment(workspace, id, identity, 'ui')
+			return { environment: await environmentView(workspace, environment), run: joined.run }
+		}
+		const identity = typeof body.identity === 'string' && body.identity.trim() !== '' ? body.identity : undefined
+		await stopEnvironment(workspace, id, identity)
+		return { environment: await environmentView(workspace, environment) }
 	}
 
 	const workspace = await workspaceOf(body, deps, false)

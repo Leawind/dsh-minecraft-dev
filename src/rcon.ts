@@ -177,15 +177,12 @@ export function rconProperties(settings: RconSettings): Record<string, string> {
 }
 
 /**
- * Rewrite a `server.properties` text with the RCON settings.
+ * Rewrite a `server.properties` text with arbitrary key/value settings.
  *
  * Kept as a text rewrite rather than a parse and re-emit: the file is a plain
  * `key=value` list and the server writes comments and ordering we would lose.
- * @param text - the file's current contents, empty when it does not exist yet.
- * @param settings - what to set.
  */
-export function updateServerProperties(text: string, settings: RconSettings): string {
-	const wanted = rconProperties(settings)
+export function updateServerParameters(text: string, wanted: Record<string, string>): string {
 	const lines = text.split(/\r?\n/)
 	// A file that ends with a newline splits into a trailing empty entry; keeping it
 	// would leave a blank line between the existing settings and the appended ones.
@@ -203,6 +200,18 @@ export function updateServerProperties(text: string, settings: RconSettings): st
 		if (!seen.has(key)) out.push(`${key}=${wanted[key] as string}`)
 	}
 	return out.length === 0 ? '' : `${out.join('\n')}\n`
+}
+
+/**
+ * Rewrite a `server.properties` text with the RCON settings.
+ *
+ * Kept as a text rewrite rather than a parse and re-emit: the file is a plain
+ * `key=value` list and the server writes comments and ordering we would lose.
+ * @param text - the file's current contents, empty when it does not exist yet.
+ * @param settings - what to set.
+ */
+export function updateServerProperties(text: string, settings: RconSettings): string {
+	return updateServerParameters(text, rconProperties(settings))
 }
 
 /** A password a server can be given without anyone having to invent one. */

@@ -9,14 +9,15 @@ description: Use when launching, testing, inspecting, or hot-reloading a Minecra
 
 ## 何时用哪个
 
-| 需求                                      | 工具                                              |
-| ----------------------------------------- | ------------------------------------------------- |
-| 查 Minecraft 版本、所需 Java 主版本、混淆 | `mc_versions`                                     |
-| 查本机装了哪些 JDK、哪个满足目标版本      | `mc_java`                                         |
-| 启动/停止、状态、日志、截图               | `mc_run`（`start`/`stop`/`status`/`logs`/`shot`） |
-| 向运行中的游戏发服务端命令                | `mc_run`（`cmd`）                                 |
-| 在运行中的游戏 JVM 里执行 Java 方法体     | `mc_run`（`exec`）                                |
-| 把方法体改动热重定义进运行中的游戏        | `mc_hotswap`                                      |
+| 需求                                      | 工具                                                   |
+| ----------------------------------------- | ------------------------------------------------------ |
+| 查 Minecraft 版本、所需 Java 主版本、混淆 | `mc_versions`                                          |
+| 查本机装了哪些 JDK、哪个满足目标版本      | `mc_java`                                              |
+| 启动/停止、状态、日志、截图               | `mc_run`（`start`/`stop`/`status`/`logs`/`shot`）      |
+| 多客户端联机测试                          | `mc_run`（`environment` 配合 `start`/`stop`/`status`） |
+| 向运行中的游戏发服务端命令                | `mc_run`（`cmd`）                                      |
+| 在运行中的游戏 JVM 里执行 Java 方法体     | `mc_run`（`exec`）                                     |
+| 把方法体改动热重定义进运行中的游戏        | `mc_hotswap`                                           |
 
 工具不探测工程、不猜构建任务；工程结构和 Gradle 任务路径由会话自己读。`mc_run` 的 `workspace` 可省略，默认用会话工作区；其他调用环境传绝对路径。
 
@@ -24,9 +25,10 @@ description: Use when launching, testing, inspecting, or hot-reloading a Minecra
 
 1. 确定目标版本后，用 `mc_versions` 查它需要的 Java 主版本，再用 `mc_java` 传 `mc_version` 检查本机运行时；留意关于 `JAVA_HOME` 与 `PATH` 不一致的警告。
 2. 读项目的 `settings.gradle.kts` / `stonecutter.gradle.kts`，跑 `gradlew tasks --all` 找到 `runClient` 一类的任务路径。
-3. 用文件工具把启动配置写成工作区的 `.dsh/minecraft-dev/runs/<id>.json`：文件名去掉 `.json` 就是配置 id，文件里不写 `id` 与 `workspace`，路径相对工作区，格式见下方 `ConfigFile`。`classes` 指向编译输出目录（通常是 `build/classes/java/main`），热重载需要它；`debug: true` 会通过 Gradle init script 给本次 JavaExec 注入 JDWP，不改仓库。`mc_run` 不提供配置的 `list`/`save`/`delete`，也没有 `config` 参数，配置由会话直接读写文件。
+3. 用文件工具把启动配置写成工作区的 `.dsh/minecraft-dev/runs/<id>.json`：文件名去掉 `.json` 就是配置 id，文件里不写 `id` 与 `workspace`，路径相对工作区，格式见下方 `ConfigFile`。`classes` 指向编译输出目录（通常是 `build/classes/java/main`），热重载需要它；`debug: true` 会通过 Gradle init script 给本次 JavaExec 注入 JDWP，不改仓库。`mc_run` 不提供配置或环境的 `list`/`save`/`delete`，也没有 `config` 参数，它们由会话直接读写文件。
 4. `mc_run` 的 `start` 传 `id`（配置文件名 stem）；要等就绪就带 `wait`（客户端 `in-world` 或别名 `connected`，服务端 `ready`）和 `timeout`。`window`/`title` 只确认窗口或标题画面已经出现，不证明 quickPlay 进入了世界；`status` 的 `runs[].phase` 会区分 `title` 与 `in-world`。不带 `wait` 时进程在后台运行，之后用 `status` 和 `logs` 跟进。进程独立存活到显式 `stop`。同一配置可以重复 `start` 多开实例；每次返回自己的 `run`，后续 `stop`/`logs`/`shot`/`cmd`/`exec` 传 `run` 精确选择实例，传 `id` 则选择该配置最新存活的实例。`debug: true` 的配置多开时，实际 JDWP 端口从配置的 `jdwpPort` 起自动顺延，运行记录里带实际端口。
-5. 验证：`logs` 可带 `filter`、`since` 游标和 `follow`；`shot` 截取窗口；`cmd` 发服务端命令；`exec` 执行 Java 片段。插件的右侧栏“启动配置”页面与 agent 维护同一批配置文件；页面里重命名会移动文件并同步该工作区旧运行记录的 `configId`，直接用文件工具改文件名不会同步旧运行记录。非法 JSON、字段值或文件名会在读取、启动和页面列出时带文件路径报错。
+5. 多客户端联机测试用环境：在 `.dsh/minecraft-dev/environments/<id>.json` 写 `EnvironmentFile`。`mc_run` 的 `start` 传 `environment` 只启动服务端；传 `environment` 和 `identity` 会确保服务端就绪再加入客户端。客户端可随时追加，同一身份在离线服务端上复用同一玩家；离开后可以用原身份重新加入，同一时间每个身份只保留一个在线客户端。`stop` 传 `environment` 停止整个环境，加 `identity` 只让该玩家离开；`status` 传 `environment` 查看服务端、玩家名单和各客户端状态。环境客户端的 `--username` 与连接目标由环境决定，会覆盖配置里的值；服务端端口取自 `address`。详见下方“联机环境”。
+6. 验证：`logs` 可带 `filter`、`since` 游标和 `follow`；`shot` 截取窗口；`cmd` 发服务端命令；`exec` 执行 Java 片段。插件的右侧栏“启动配置”页面与 agent 维护同一批配置文件；页面里重命名会移动文件并同步该工作区旧运行记录的 `configId`，直接用文件工具改文件名不会同步旧运行记录。非法 JSON、字段值或文件名会在读取、启动和页面列出时带文件路径报错。
 
 ## 配置文件格式
 
@@ -48,6 +50,7 @@ interface ConfigFile {
 	offline?: boolean
 	showLoadWarnings?: boolean
 	isolatedDesktop?: boolean // Windows
+	windowTitle?: boolean | string // false 保留游戏默认标题；字符串是方括号里的名称
 	quickPlay?: {
 		singleplayer?: string
 		multiplayer?: string
@@ -63,6 +66,30 @@ interface ConfigFile {
 	}
 }
 ```
+
+## 联机环境
+
+```ts
+interface EnvironmentFile {
+	description?: string
+	server?: string // 服务端配置 id
+	client?: string // 客户端配置 id
+	address?: string // 'host' 或 'host:port'；客户端加入时必填，缺省端口 25565
+}
+```
+
+- 文件位于工作区的 `.dsh/minecraft-dev/environments/<id>.json`，至少写 `server` 或 `client`；`client` 必须配合 `address`。
+- 环境只定义服务端与客户端配方及地址，不固定成员列表。服务端由第一次 `start` 或客户端加入按需启动；之后随时可加入新身份。服务端配置已被环境外的一个实例占用时，环境会拒绝再启动一份。
+- `start` 的环境服务端可等 `wait: "ready"`；加入客户端可等 `wait: "connected"`、`in-world` 等客户端阶段。`timeout` 分别作用于服务端就绪与之后的客户端等待。
+- `identity` 是玩家名（1–16 位字母、数字或 `_`）。在 `online-mode=false` 的服务端上同名即同一离线玩家；在线验证服务器不保证同名同账号。
+- 环境启动不会改变服务端/客户端配置文件本身；它只影响本次运行。停止环境不删除玩家名单，之后仍可用原身份加入。
+
+## 客户端窗口标题
+
+- 客户端窗口默认显示为 `[自定义名称] 分支名 配置id`；分支名来自工作区所在的 git 分支，没有分支时省略。`windowTitle` 写名称会替换方括号中的内容；`windowTitle: false` 保留游戏自己的标题。
+- 联机客户端没有显式名称时用玩家身份作为自定义名称；显式名称优先于玩家身份。
+- Windows 下由插件在游戏运行期间维持这个标题，游戏自己更新标题后会被改回；其他平台不生效，独立桌面实例也不应用。
+- 该功能不依赖 Minecraft 版本或加载器；它作用于客户端窗口，服务端不受影响。
 
 ## 常见取舍
 

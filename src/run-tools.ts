@@ -20,9 +20,13 @@ import {
 	startConfig,
 	stopConfig,
 	waitForPhase,
+	type RunView,
 } from './run-service.ts'
 import { findRun } from './run-state.ts'
 import { isAlive } from './run-state.ts'
+import type { RunRecord } from './run-state.ts'
+import { readEnvironment } from './environments.ts'
+import { environmentView, ensureEnvironmentServer, joinEnvironment, stopEnvironment } from './environment-service.ts'
 import type { Phase } from './readiness.ts'
 import { dataDir, usesIsolatedDesktop } from './runs.ts'
 import { captureWindow, chooseShotChannel, readCapture, type ShotChannel } from './capture.ts'
@@ -69,6 +73,8 @@ function runRowOf(state: Awaited<ReturnType<typeof runStateOf>>) {
 		started_at: run.startedAt,
 		...(run.origin === undefined ? {} : { origin: run.origin }),
 		kind: run.kind,
+		...(run.environmentId === undefined ? {} : { environment_id: run.environmentId }),
+		...(run.identity === undefined ? {} : { identity: run.identity }),
 		...(run.jdwpPort === undefined ? {} : { jdwp_port: run.jdwpPort }),
 		...(readiness.phase === undefined ? {} : { phase: readiness.phase }),
 		outcome: state.outcome,
@@ -76,6 +82,30 @@ function runRowOf(state: Awaited<ReturnType<typeof runStateOf>>) {
 		...(readiness.crashReport === undefined ? {} : { crash_report: readiness.crashReport }),
 		error_lines: readiness.errorLines,
 		...(run.exitCode === undefined || run.exitCode === null ? {} : { exit_code: run.exitCode }),
+	}
+}
+
+/** The environment's current server and one newest run per known identity. */
+async function environmentRecords(workspace: string, id: string): Promise<RunRecord[]> {
+	const environment = await readEnvironment(workspace, id)
+	if (environment === undefined) throw new Error(`no environment with id "${id}" in ${workspace}`)
+	const view = await environmentView(workspace, environment)
+	const runs = [view.server, ...view.clients.map((client) => client.run)].filter(
+		(run): run is RunView => run !== undefined,
+	)
+	return runs.map((run) => findRun(run.runId)).filter((record): record is RunRecord => record !== undefined)
+}
+
+/** The launch response's minimal run, including environment membership. */
+function startedRun(run: Awaited<ReturnType<typeof startConfig>>) {
+	return {
+		run_id: run.runId,
+		config_id: run.configId,
+		pid: run.pid,
+		log_path: run.logPath,
+		started_at: run.startedAt,
+		...(run.origin === undefined ? {} : { origin: run.origin }),
+		...(run.jdwpPort === undefined ? {} : { jdwp_port: run.jdwpPort }),
 	}
 }
 
@@ -133,6 +163,8 @@ const OUTPUT_SCHEMA = schema({
 					origin: { type: 'string', enum: ['agent', 'ui'] },
 					jdwp_port: { type: 'integer' },
 					kind: { type: 'string', required: true },
+					environment_id: { type: 'string' },
+					identity: { type: 'string' },
 					phase: { type: 'string' },
 					outcome: { type: 'string', required: true },
 					crashed: { type: 'boolean', required: true },
@@ -224,8 +256,8 @@ export function registerRunTools(ctx: Context, defaultWorkspace: string | undefi
 		defineTool({
 			name: 'mc_run',
 			description: [
-				"A workspace's run configs and game processes. Config files: `.dsh/minecraft-dev/runs/<id>.json` (stem = id; no id/workspace; relative paths), edited with file tools, never by this tool; it does not inspect the project (call `gradlew tasks`).",
-				"ConfigFile = { description?: string; task?: string; command?: string; args?: string[]; env?: Record<string,string>; debug?: boolean; jdwpPort?: number; classes?: string[]; kind?: 'client'|'server'; gameDir?: string; serverTask?: string; serverGameDir?: string; rconPort?: number; offline?: boolean; showLoadWarnings?: boolean; isolatedDesktop?: boolean; quickPlay?: { singleplayer?: string; multiplayer?: string; path?: string; via?: 'args'|'init-script' }; world?: { from?: string; gamemode?: 'creative'|'survival'; flat?: boolean; seed?: string; reset?: boolean } } (one of task/command)",
+				"A workspace's run configs and game processes. Configs: `.dsh/minecraft-dev/runs/<id>.json` (stem = id; no id/workspace; relative paths), edited with file tools; it does not inspect the project (call `gradlew tasks`). The `minecraft-dev-tools` skill documents ConfigFile.",
+				'Environments: `.dsh/minecraft-dev/environments/<id>.json` = { server?, client?, address? }. start environment ensures its server; add identity joins a client; stop environment or one identity; status inspects. Environment launches override quickPlay/--username and the server port.',
 				'start may repeat for concurrent instances; target one by its run id (id picks the newest running).',
 				"world: reuse if present; `from` copies; else the target's dedicated server (serverTask, serverGameDir) generates/caches it.",
 				'status.outcome: running | ready | incomplete | failed | completed.',
@@ -246,6 +278,14 @@ export function registerRunTools(ctx: Context, defaultWorkspace: string | undefi
 				id: {
 					type: 'string',
 					description: 'Config file stem.',
+				},
+				environment: {
+					type: 'string',
+					description: 'Environment id (start/stop/status).',
+				},
+				identity: {
+					type: 'string',
+					description: 'Player identity: start joins, stop leaves. Same name is the same player.',
 				},
 				pid: {
 					type: 'number',
@@ -304,7 +344,8 @@ export function registerRunTools(ctx: Context, defaultWorkspace: string | undefi
 				wait: {
 					type: 'string',
 					enum: ['window', 'title', 'loading-world', 'in-world', 'ready', 'connected'],
-					description: 'start: wait for phase (connected/in-world = in world; ready = server up).',
+					description:
+						'start: wait for phase (connected/in-world = in world; ready = server up); with environment, server ready, or client when identity is given.',
 				},
 				timeout: {
 					type: 'number',
@@ -326,7 +367,10 @@ export function registerRunTools(ctx: Context, defaultWorkspace: string | undefi
 						for (const run of value.runs) {
 							const where = run.phase === undefined ? run.outcome : `${run.phase} · ${run.outcome}`
 							const ending = run.alive ? 'alive' : `exited${run.exit_code === undefined ? '' : ` (${run.exit_code})`}`
-							lines.push(`  ${run.run_id} · pid ${run.pid} · ${where} · ${ending}`)
+							const member = run.environment_id
+								? ` · ${run.environment_id}${run.identity ? `/${run.identity}` : ''}`
+								: ''
+							lines.push(`  ${run.run_id} · pid ${run.pid}${member} · ${where} · ${ending}`)
 							if (run.crash_report !== undefined) lines.push(`    crash report: ${run.crash_report}`)
 							if (run.error_lines > 0) lines.push(`    ${run.error_lines} ERROR line(s)`)
 						}
@@ -409,18 +453,89 @@ export function registerRunTools(ctx: Context, defaultWorkspace: string | undefi
 				if (!path.isAbsolute(workspace)) throw new Error('workspace must be an absolute path')
 				const action = String(args.action)
 				const notes: string[] = []
+				const environmentId =
+					typeof args.environment === 'string' && args.environment.trim() !== '' ? args.environment.trim() : undefined
+				const identity =
+					typeof args.identity === 'string' && args.identity.trim() !== '' ? args.identity.trim() : undefined
+				const seconds = Math.min(Math.max(Number.isFinite(args.timeout) ? Number(args.timeout) : 240, 5), 1800)
+				if (identity !== undefined && environmentId === undefined) {
+					throw new Error('identity requires environment')
+				}
 
 				if (action === 'status') {
 					const wanted = phaseOf(args.wait)
-					const records = runViews(workspace)
-						.map((view) => findRun(view.runId))
-						.filter((record): record is NonNullable<typeof record> => record !== undefined)
+					const records =
+						environmentId === undefined
+							? runViews(workspace)
+									.map((view) => findRun(view.runId))
+									.filter((record): record is NonNullable<typeof record> => record !== undefined)
+							: await environmentRecords(workspace, environmentId)
 					const states = await Promise.all(records.map((record) => runStateOf(record, wanted)))
-					if (states.length === 0) notes.push('这个工作区没有记录到运行；日志路径在上次 start 的返回里。')
+					if (states.length === 0) {
+						notes.push(
+							environmentId === undefined
+								? '这个工作区没有记录到运行；日志路径在上次 start 的返回里。'
+								: `环境 ${environmentId} 没有记录到运行。`,
+						)
+					}
 					for (const state of states) {
 						if (state.readiness.crashReport !== undefined) notes.push(`崩溃报告：${state.readiness.crashReport}`)
 					}
+					if (environmentId !== undefined) {
+						const environment = await readEnvironment(workspace, environmentId)
+						if (environment !== undefined) {
+							const view = await environmentView(workspace, environment)
+							if (view.clients.length > 0) {
+								notes.push(`玩家身份：${view.clients.map((client) => client.identity).join(', ')}`)
+							}
+						}
+					}
 					return { action, workspace, runs: states.map(runRowOf), notes }
+				}
+
+				if (action === 'start' && environmentId !== undefined) {
+					if (typeof args.id === 'string' && args.id !== '')
+						throw new Error('use either environment or id for start, not both')
+					const environment = await readEnvironment(workspace, environmentId)
+					if (environment === undefined) throw new Error(`no environment with id "${environmentId}" in ${workspace}`)
+					const wanted = phaseOf(args.wait)
+					if (identity === undefined) {
+						if (wanted === 'window' || wanted === 'title' || wanted === 'loading-world') {
+							throw new Error('without an identity, wait applies to the environment server and accepts "ready"')
+						}
+						const server = await ensureEnvironmentServer(workspace, environment, 'agent')
+						if (server.server === undefined) {
+							throw new Error(`environment "${environmentId}" has no server; pass identity to join a client`)
+						}
+						notes.push('环境服务端已启动；用 start + identity 可随时加入客户端。')
+						if (wanted === undefined) {
+							return { action, workspace, run: startedRun(server.server), notes }
+						}
+						const record = findRun(server.server.runId)
+						if (record === undefined) throw new Error(`run ${server.server.runId} vanished before it could be watched`)
+						const state = await waitForPhase(record, 'in-world', seconds * 1000)
+						notes.push(describeOutcome(state.outcome, 'in-world', state.readiness.phase, seconds))
+						if (state.readiness.crashReport !== undefined) notes.push(`崩溃报告：${state.readiness.crashReport}`)
+						return { action, workspace, run: startedRun(server.server), runs: [runRowOf(state)], notes }
+					}
+					const joined = await joinEnvironment(workspace, environmentId, identity, 'agent', seconds * 1000)
+					if (joined.existing) notes.push(`身份 ${identity} 已在环境 ${environmentId} 中运行，复用现有客户端。`)
+					notes.push(`玩家身份 ${identity} 已加入环境 ${environmentId}。`)
+					const started = startedRun(joined.run)
+					if (wanted === undefined) {
+						return { action, workspace, run: started, notes }
+					}
+					const record = findRun(joined.run.runId)
+					if (record === undefined) throw new Error(`run ${joined.run.runId} vanished before it could be watched`)
+					const state = await waitForPhase(record, wanted, seconds * 1000)
+					notes.push(describeOutcome(state.outcome, wanted, state.readiness.phase, seconds))
+					if ((wanted === 'window' || wanted === 'title') && joined.run.kind === 'client') {
+						notes.push(
+							`wait "${wanted}" 只确认${wanted === 'window' ? '窗口已创建' : '标题画面已出现'}，不确认是否进入世界；要确认进入存档或服务器请用 wait: "connected"。`,
+						)
+					}
+					if (state.readiness.crashReport !== undefined) notes.push(`崩溃报告：${state.readiness.crashReport}`)
+					return { action, workspace, run: started, runs: [runRowOf(state)], notes }
 				}
 
 				if (action === 'start') {
@@ -444,15 +559,7 @@ export function registerRunTools(ctx: Context, defaultWorkspace: string | undefi
 					} else if (config.quickPlay?.multiplayer !== undefined) {
 						notes.push(`quickPlay 连接服务器 ${config.quickPlay.multiplayer}`)
 					}
-					const started = {
-						run_id: run.runId,
-						config_id: run.configId,
-						pid: run.pid,
-						log_path: run.logPath,
-						started_at: run.startedAt,
-						...(run.origin === undefined ? {} : { origin: run.origin }),
-						...(run.jdwpPort === undefined ? {} : { jdwp_port: run.jdwpPort }),
-					}
+					const started = startedRun(run)
 					const wanted = phaseOf(args.wait)
 					if (wanted === undefined) {
 						notes.push('进程在后台运行；要等就绪请带 wait，跟进状态用 status 或 logs。')
@@ -460,7 +567,6 @@ export function registerRunTools(ctx: Context, defaultWorkspace: string | undefi
 					}
 					const record = findRun(run.runId)
 					if (record === undefined) throw new Error(`run ${run.runId} vanished before it could be watched`)
-					const seconds = Math.min(Math.max(Number.isFinite(args.timeout) ? Number(args.timeout) : 240, 5), 1800)
 					const state = await waitForPhase(record, wanted, seconds * 1000)
 					notes.push(describeOutcome(state.outcome, wanted, state.readiness.phase, seconds))
 					if ((wanted === 'window' || wanted === 'title') && run.kind === 'client') {
@@ -481,6 +587,16 @@ export function registerRunTools(ctx: Context, defaultWorkspace: string | undefi
 				}
 
 				if (action === 'stop') {
+					if (environmentId !== undefined) {
+						if (typeof args.run === 'string' || typeof args.id === 'string') {
+							throw new Error('use either environment or run/id for stop, not both')
+						}
+						const { stopped } = await stopEnvironment(workspace, environmentId, identity)
+						if (stopped.length === 0) notes.push(`环境 ${environmentId} 没有运行中的实例。`)
+						else notes.push(`环境 ${environmentId} 已停止（${stopped.length} 个实例）。`)
+						for (const run of stopped) notes.push(`已停止 ${run.runId}（pid ${run.pid}）`)
+						return { action, workspace, notes }
+					}
 					const target = {
 						...(typeof args.run === 'string' ? { run: args.run } : {}),
 						...(typeof args.id === 'string' ? { id: args.id } : {}),

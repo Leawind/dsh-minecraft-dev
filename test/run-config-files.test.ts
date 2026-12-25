@@ -197,7 +197,11 @@ test('mc_run starts a config by file stem even when a sibling file is invalid', 
 	await writeExitWrapper(workspace)
 	const dir = runsDir(workspace)
 	await mkdir(dir, { recursive: true })
-	await writeFile(path.join(dir, 'good.json'), JSON.stringify({ task: ':client:runClient' }), 'utf8')
+	await writeFile(
+		path.join(dir, 'good.json'),
+		JSON.stringify({ task: ':client:runClient', windowTitle: false }),
+		'utf8',
+	)
 	await writeFile(path.join(dir, 'broken.json'), '{', 'utf8')
 
 	const tools: ToolDefinition[] = []

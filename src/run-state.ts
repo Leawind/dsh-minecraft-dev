@@ -25,6 +25,10 @@ export interface RunRecord {
 	classes: string[]
 	/** client or dedicated server: decides how readiness is read */
 	kind: 'client' | 'server'
+	/** the multiplayer environment that owns this run, when any */
+	environmentId?: string
+	/** the player identity a client run joined with */
+	identity?: string
 	/** the game directory the run writes into, when it was resolved */
 	gameDir?: string
 	/** the inactive Windows desktop holding a run's window, when isolated */
@@ -80,6 +84,8 @@ function recordOf(raw: unknown): RunRecord | undefined {
 		kind,
 	}
 	if (value.origin === 'agent' || value.origin === 'ui') record.origin = value.origin
+	if (typeof value.environmentId === 'string' && value.environmentId !== '') record.environmentId = value.environmentId
+	if (typeof value.identity === 'string' && value.identity !== '') record.identity = value.identity
 	if (typeof value.jdwpPort === 'number' && Number.isInteger(value.jdwpPort) && value.jdwpPort > 0) {
 		record.jdwpPort = value.jdwpPort
 	}

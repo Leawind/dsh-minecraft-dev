@@ -51,14 +51,15 @@ import {
 } from './runs.ts'
 import { outcomeOf, readReadiness, type Outcome, type Phase, type Readiness } from './readiness.ts'
 import { provisionWorld } from './provision.ts'
-import { quickPlayArgs, resolveGameDir, worldNameOf } from './world.ts'
-import { generateRconPassword, rconCommand, updateServerProperties } from './rcon.ts'
+import { quickPlayArgs, resolveGameDir, worldNameOf, type QuickPlay } from './world.ts'
+import { generateRconPassword, rconCommand, updateServerParameters, updateServerProperties } from './rcon.ts'
 import {
 	desktopLauncherPath,
 	desktopLauncherSource,
 	isolatedCommandLine,
 	isolatedDesktopName,
 } from './isolated-desktop.ts'
+import { resolveWindowTitle, startWindowTitleWatcher } from './window-title.ts'
 
 const execFileAsync = promisify(execFile) as (
 	file: string,
@@ -89,6 +90,10 @@ export interface RunView {
 	jdwpPort?: number
 	/** client or server */
 	kind: 'client' | 'server'
+	/** the multiplayer environment that owns this run, when any */
+	environmentId?: string
+	/** the player identity a client run joined with */
+	identity?: string
 	/** the process's exit code once it is gone */
 	exitCode?: number | null
 }
@@ -110,6 +115,8 @@ export function runView(record: RunRecord): RunView {
 		...(record.origin === undefined ? {} : { origin: record.origin }),
 		...(record.jdwpPort === undefined ? {} : { jdwpPort: record.jdwpPort }),
 		kind: record.kind,
+		...(record.environmentId === undefined ? {} : { environmentId: record.environmentId }),
+		...(record.identity === undefined ? {} : { identity: record.identity }),
 		...(record.exitCode === undefined ? {} : { exitCode: record.exitCode }),
 	}
 }
@@ -301,6 +308,34 @@ function claimJdwpPort(base: number): number {
 	return port
 }
 
+export interface StartOptions {
+	/** the environment this run becomes a member of */
+	environmentId?: string
+	/** player identity for a client run; it becomes the launch's --username */
+	identity?: string
+	/** override the stored quick-play target, used when joining an environment */
+	quickPlay?: QuickPlay
+	/** server port to write into server.properties before the server reads it */
+	serverPort?: number
+}
+
+/** Replace a stored --username option with the identity for this launch. */
+export function withIdentity(args: readonly string[] | undefined, identity: string): string[] {
+	const out: string[] = []
+	const entries = args ?? []
+	for (let index = 0; index < entries.length; index += 1) {
+		const arg = entries[index] as string
+		if (arg === '--username') {
+			index += 1
+			continue
+		}
+		if (arg.startsWith('--username=')) continue
+		out.push(arg)
+	}
+	out.push('--username', identity)
+	return out
+}
+
 /**
  * Start one configuration in the background, capturing its output to a log file.
  * Each call is an independent instance; the same configuration may be started
@@ -308,30 +343,58 @@ function claimJdwpPort(base: number): number {
  * @param workspace - the workspace the process runs in.
  * @param id - configuration id.
  * @param origin - the surface requesting the run, kept with the record.
+ * @param options - environment membership, identity, and one-launch overrides.
  * @returns the started run; a debug configuration also gets its JDWP init script.
  */
-export async function startConfig(workspace: string, id: string, origin: RunOrigin): Promise<RunView> {
+export async function startConfig(
+	workspace: string,
+	id: string,
+	origin: RunOrigin,
+	options: StartOptions = {},
+): Promise<RunView> {
 	const config = await findConfig(workspace, id)
 	if (!config) throw new Error(`no config with id "${id}" in ${workspace}`)
 	const startedAt = new Date()
 	const nonce = randomBytes(3).toString('hex')
 	const runId = `${config.id}-${startedAt.getTime()}-${nonce}`
 	const jdwpPort = config.debug === true ? claimJdwpPort(config.jdwpPort ?? DEFAULT_JDWP_PORT) : undefined
-	const launchConfig = jdwpPort === undefined ? config : { ...config, jdwpPort }
+	const args = options.identity === undefined ? config.args : withIdentity(config.args, options.identity)
+	const quickPlay = options.quickPlay ?? config.quickPlay
+	const kind = configKind(config)
+	// Window labels are a Windows feature: the game owns its title, so the plugin
+	// retitles the window from outside. A command config has no Gradle init script
+	// to carry the helper's marker.
+	const title =
+		kind === 'client' && config.command === undefined && process.platform === 'win32'
+			? await resolveWindowTitle(workspace, config, options.identity)
+			: undefined
+	const marker = title === undefined ? undefined : `-Ddsh.windowTitleId=${runId}`
+	const launchConfig: RunConfig = {
+		...config,
+		...(jdwpPort === undefined ? {} : { jdwpPort }),
+		...(args === undefined ? {} : { args }),
+		...(quickPlay === undefined ? {} : { quickPlay }),
+	}
 	let scriptFile: string | undefined
+	let scriptFilePerRun = false
 
 	try {
 		const isolated = usesIsolatedDesktop(config)
 
 		const wrapper = await findWrapper(workspace)
 		if (config.task && !wrapper) throw new Error(`no Gradle wrapper (gradlew or gradlew.bat) in ${workspace}`)
-		const initScript = config.debug === true ? initScriptPathOf(config.id, nonce) : initScriptPathOf(config.id)
+		// An identity, quick-play override or title marker differs per launch, so its
+		// init script must too. Sharing the config's default file would let a second
+		// join overwrite the arguments before the first Gradle build reads them.
+		scriptFilePerRun =
+			config.debug === true || options.identity !== undefined || options.quickPlay !== undefined || marker !== undefined
+		const initScript = scriptFilePerRun ? initScriptPathOf(config.id, nonce) : initScriptPathOf(config.id)
 		const launch = launchFor(launchConfig, wrapper ?? '', initScript)
 
-		const kind = configKind(config)
 		// Entering a world needs the save to exist first; a run that does not ask for
-		// one leaves the game directory alone.
-		const worldName = worldNameOf(config.quickPlay)
+		// one leaves the game directory alone. An environment connection overrides
+		// quick play, so its local world block must not provision a server either.
+		const worldName = options.quickPlay === undefined ? worldNameOf(config.quickPlay) : undefined
 		const provisioned =
 			worldName !== undefined && config.world !== undefined
 				? await provisionWorld({ workspace, config, name: worldName })
@@ -342,7 +405,9 @@ export async function startConfig(workspace: string, id: string, origin: RunOrig
 		const serverGameDir =
 			kind === 'server' ? (await resolveGameDir(workspace, config.gameDir ?? undefined)).dir : undefined
 		const rcon =
-			serverGameDir === undefined ? undefined : await enableRcon(serverGameDir, config.rconPort ?? DEFAULT_RCON_PORT)
+			serverGameDir === undefined
+				? undefined
+				: await enableRcon(serverGameDir, config.rconPort ?? DEFAULT_RCON_PORT, options.serverPort)
 
 		// Forge and NeoForge put a "warning while loading mods" screen in front of the
 		// title when the loader saw anything to complain about, and that screen waits
@@ -357,7 +422,7 @@ export async function startConfig(workspace: string, id: string, origin: RunOrig
 			await suppressOnboarding(clientGameDir)
 		}
 
-		const script = initScriptFor(launchConfig)
+		const script = initScriptFor(launchConfig, marker === undefined ? undefined : { jvmArgs: [marker] })
 		if (script !== undefined) {
 			scriptFile = initScript
 			await mkdir(path.dirname(scriptFile), { recursive: true })
@@ -405,11 +470,20 @@ export async function startConfig(workspace: string, id: string, origin: RunOrig
 		// exit handler below still has to append the exit line to the same file.
 		child.stdout?.pipe(stream, { end: false })
 		child.stderr?.pipe(stream, { end: false })
+		if (title !== undefined && marker !== undefined && child.pid !== undefined) {
+			try {
+				await startWindowTitleWatcher({ rootPid: child.pid, marker, title })
+			} catch (error) {
+				stream.write(
+					`[dsh-minecraft-dev] window title helper failed: ${error instanceof Error ? error.message : String(error)}\n`,
+				)
+			}
+		}
 		child.on('exit', (code) => {
 			setExitCode(runId, code)
 			stream.write(`\n[process exited with code ${code ?? 'null'}]\n`)
 			stream.end()
-			if (scriptFile !== undefined && config.debug === true) {
+			if (scriptFile !== undefined && scriptFilePerRun) {
 				void rm(scriptFile, { force: true }).catch(() => undefined)
 			}
 		})
@@ -425,6 +499,8 @@ export async function startConfig(workspace: string, id: string, origin: RunOrig
 			...(jdwpPort === undefined ? {} : { jdwpPort }),
 			classes: classDirsOf(config),
 			kind,
+			...(options.environmentId === undefined ? {} : { environmentId: options.environmentId }),
+			...(options.identity === undefined ? {} : { identity: options.identity }),
 			...(provisioned === undefined ? {} : { gameDir: provisioned.gameDir }),
 			...(desktop === undefined ? {} : { desktop }),
 			...(rcon === undefined ? {} : { rcon }),
@@ -473,12 +549,18 @@ export async function suppressLoadWarnings(gameDir: string, task: string | undef
 	await writeFile(file, withLoadWarningsOff(existing, loader), 'utf8')
 }
 
-export async function enableRcon(gameDir: string, port: number): Promise<{ port: number; password: string }> {
+export async function enableRcon(
+	gameDir: string,
+	port: number,
+	serverPort?: number,
+): Promise<{ port: number; password: string }> {
 	const file = path.join(gameDir, 'server.properties')
 	const existing = await readFile(file, 'utf8').catch(() => '')
 	const password = generateRconPassword()
 	await mkdir(gameDir, { recursive: true })
-	await writeFile(file, updateServerProperties(existing, { enabled: true, port, password }), 'utf8')
+	let next = updateServerProperties(existing, { enabled: true, port, password })
+	if (serverPort !== undefined) next = updateServerParameters(next, { 'server-port': String(serverPort) })
+	await writeFile(file, next, 'utf8')
 	return { port, password }
 }
 

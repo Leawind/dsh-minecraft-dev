@@ -105,6 +105,7 @@ test('the run route drives one workspace end to end', async (context) => {
 			debug: true,
 			jdwpPort: 5099,
 			classes: ['build/classes/java/main'],
+			windowTitle: false,
 		},
 	})
 	assert.equal(saved.ok, true, saved.error)
@@ -164,6 +165,7 @@ test('the run route drives one workspace end to end', async (context) => {
 			debug: true,
 			jdwpPort: 5099,
 			classes: ['build/classes/java/main'],
+			windowTitle: false,
 		},
 	})
 
@@ -215,6 +217,7 @@ test('the run route drives one workspace end to end', async (context) => {
 			debug: true,
 			jdwpPort: 5099,
 			classes: ['build/classes/java/main'],
+			windowTitle: false,
 		},
 	})
 	assert.equal(renamed.ok, true, renamed.error)
@@ -296,7 +299,7 @@ test('the same configuration starts independent instances and stops them separat
 	await post({
 		action: 'save',
 		workspace,
-		config: { id: 'client', task: ':fabric:runClient', debug: true, jdwpPort: 5199 },
+		config: { id: 'client', task: ':fabric:runClient', debug: true, jdwpPort: 5199, windowTitle: false },
 	})
 	const [first, second] = await Promise.all([
 		post({ action: 'start', workspace, id: 'client' }),
@@ -376,7 +379,11 @@ test(
 			await rm(root, { recursive: true, force: true })
 		})
 
-		await post({ action: 'save', workspace, config: { id: 'client', task: ':fabric:runClient' } })
+		await post({
+			action: 'save',
+			workspace,
+			config: { id: 'client', task: ':fabric:runClient', windowTitle: false },
+		})
 		const started = await post({ action: 'start', workspace, id: 'client' })
 		assert.equal(started.ok, true, started.error)
 		const runId = String(started.value?.run?.['runId'])
