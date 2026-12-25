@@ -15,7 +15,6 @@ import { cmdCommandLine, gradleArgs, initScriptFor, initScriptPathOf, launchFor 
 import {
 	changedSince,
 	classFilesUnder,
-	classifyFailure,
 	hasEnhancedRedefinition,
 	hasMixinAgent,
 	isGameMainClass,
@@ -23,7 +22,8 @@ import {
 	parseCommandLine,
 	parseJcmdList,
 	parseJdwpPort,
-	parseRedefineOutput,
+	parseRedefineReport,
+	retryPerClass,
 } from '../src/hotswap.ts'
 
 const NEWLINE = String.fromCharCode(10)
@@ -256,19 +256,34 @@ test('reads jcmd VM.command_line sections', () => {
 	assert.equal(isJbr('openjdk version "21.0.5"'), false)
 })
 
-test('classifies redefinition failures by what the developer must do', () => {
-	assert.equal(classifyFailure('schema change not implemented'), 'structural')
-	assert.equal(classifyFailure('class not loaded'), 'not-loaded')
-	assert.equal(classifyFailure('something unexpected'), 'other')
-	const parsed = parseRedefineOutput(
-		['{"class":"a.B","ok":true}', '{"class":"a.C","ok":false,"error":"schema change not implemented"}', 'noise'].join(
-			NEWLINE,
-		),
+test('parses structured redefinition outcomes', () => {
+	const report = parseRedefineReport(
+		[
+			'{"class":"a.B","ok":true}',
+			'{"class":"a.C","ok":false,"kind":"structural","error":"UnsupportedOperationException: add method not implemented"}',
+			'{"class":"a.D","ok":false,"kind":"not-loaded","error":"class not loaded"}',
+			'{"class":"a.E","ok":false,"kind":"unknown","error":"something unexpected"}',
+			'{"batch":true,"ok":false,"kind":"structural","error":"UnsupportedOperationException: batch failed"}',
+			'noise',
+		].join(NEWLINE),
 	)
-	assert.deepEqual(parsed, [
-		{ class: 'a.B', ok: true },
-		{ class: 'a.C', ok: false, error: 'schema change not implemented', kind: 'structural' },
-	])
+	assert.deepEqual(report, {
+		results: [
+			{ class: 'a.B', ok: true },
+			{
+				class: 'a.C',
+				ok: false,
+				kind: 'structural',
+				error: 'UnsupportedOperationException: add method not implemented',
+			},
+			{ class: 'a.D', ok: false, kind: 'not-loaded', error: 'class not loaded' },
+			{ class: 'a.E', ok: false, kind: 'failed', error: 'something unexpected' },
+		],
+		batch: { kind: 'structural', error: 'UnsupportedOperationException: batch failed' },
+	})
+	assert.equal(retryPerClass({ enhanced: false, mixinAgent: false }), true)
+	assert.equal(retryPerClass({ enhanced: true, mixinAgent: false }), false)
+	assert.equal(retryPerClass({ enhanced: false, mixinAgent: true }), false)
 })
 
 test('filters changed class files by modification time', () => {
@@ -296,6 +311,12 @@ test('derives class names from the compiled output layout', async () => {
 			files.map((file) => file.name),
 			['io.example.Thing', 'io.example.Thing$Inner'],
 		)
+
+		await assert.rejects(classFilesUnder([path.join(root, 'missing')]), /cannot read class path/)
+		const other = path.join(root, 'other')
+		await mkdir(path.join(other, 'io', 'example'), { recursive: true })
+		await writeFile(path.join(other, 'io', 'example', 'Thing.class'), '')
+		await assert.rejects(classFilesUnder([root, other]), /more than one input/)
 	} finally {
 		await rm(root, { recursive: true, force: true })
 	}
@@ -421,6 +442,8 @@ test('a launch resolves the wrapper, the init script and the program arguments',
 	})
 	assert.ok(script !== undefined)
 	assert.match(script, /-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=127.0.0.1:5099/)
+	assert.match(script, /if \(path == ':runClient'\) \{/)
+	assert.doesNotMatch(script, /name ==~/)
 	assert.match(script, /argumentProviders\.add\(new CommandLineArgumentProvider\(\) \{/)
 	assert.match(script, /Iterable<String> asArguments\(\) \{ return \[ '--quickPlaySingleplayer=dsh-dev' \] \}/)
 	// A server run never gets the client's quick-play flags, but it does get the
@@ -434,7 +457,19 @@ test('a launch resolves the wrapper, the init script and the program arguments',
 	})
 	assert.ok(serverScript !== undefined)
 	assert.match(serverScript, /-Dfabric\.log\.disableAnsi=false/)
+	assert.match(serverScript, /if \(path == ':runServer'\) \{/)
 	assert.doesNotMatch(serverScript, /quickPlay/)
+
+	// A bare task name stays a name guard; a project path is compared exactly.
+	const namedTask = initScriptFor({
+		id: 'named',
+		workspace: '/w',
+		task: 'runClient',
+		debug: true,
+		jdwpPort: 5099,
+	})
+	assert.ok(namedTask !== undefined)
+	assert.match(namedTask, /if \(name == 'runClient'\) \{/)
 
 	// A raw command is outside Gradle's JavaExec, so there is no init script.
 	assert.equal(initScriptFor({ id: 'raw', workspace: '/w', command: 'java -jar server.jar' }), undefined)
@@ -750,13 +785,6 @@ test('a save is never written by the plugin: the plan is reuse, copy, cache, gen
 	assert.equal(cacheKeyOf(':1.20.1-forge:runClient'), '1.20.1-forge-runClient')
 	assert.equal(cacheKeyOf(undefined), 'run')
 	assert.equal(settingsOf({ seed: '7', gamemode: 'survival' }, 'n', 1, 'p').seed, '7')
-})
-
-test('only client tasks receive the quick-play flags', async () => {
-	const { isClientTask } = await import('../src/world.ts')
-	assert.equal(isClientTask('runClient'), true)
-	assert.equal(isClientTask('runServer'), false)
-	assert.equal(isClientTask('runClient', 'client'), true)
 })
 
 test('readiness follows a client from launch to the world', async () => {

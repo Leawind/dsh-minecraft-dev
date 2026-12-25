@@ -17,10 +17,7 @@ import { agentOptions, ensureAgent, execDir as agentExecDir, type AgentBuild } f
 import {
 	ExecFailure,
 	parseAgentAnswer,
-	namesWorkspace,
 	parsePortFile,
-	pickGameProcess,
-	sideOfProcess,
 	requestLineOf,
 	tailOf,
 	type ExecOp,
@@ -30,11 +27,9 @@ import {
 	type PortFile,
 	type Side,
 } from './exec.ts'
-import { isGameMainClass, parseJcmdList, parseJdwpPort } from './hotswap.ts'
-import { commandLine, listProcesses, resolveJava } from './jvm.ts'
-import { listeningPidFromLsof, listeningPidFromNetstat, listeningPidFromSs } from './listeners.ts'
+import { findGameProcess } from './game-target.ts'
+import { resolveJava } from './jvm.ts'
 import { dataDir as pluginDataDir } from './runs.ts'
-import { isAlive } from './run-state.ts'
 
 const execFileAsync = promisify(execFile) as (
 	file: string,
@@ -267,18 +262,10 @@ function afterOf(afterMs: number | undefined): number {
 	return Math.min(Math.max(Math.round(afterMs), 0), MAX_AFTER_MS)
 }
 
-interface Candidate extends GameProcess {
-	commandLine: string
-}
-
 /**
- * The JVM this call means: an explicit pid, the game JVM of a named run, or
- * the one game JVM discovery finds.
- *
- * A run's JDWP port names its game JVM directly. The plugin's own recorded pid
- * is only the wrapper (`cmd.exe`/Gradle) and cannot be attached to. A command
- * belongs to the run it names, so `ownWorkspace` narrows ordinary discovery to
- * that run's workspace instead of another project's game.
+ * The JVM this call means. The process access and disambiguation live in
+ * game-target.ts, shared with mc_hotswap; a run is addressed by its JDWP port
+ * because the run record's pid is the Gradle wrapper, not the game JVM.
  */
 async function resolveProcess(
 	java: string,
@@ -287,145 +274,18 @@ async function resolveProcess(
 	ownWorkspace: boolean,
 	signal?: AbortSignal,
 ): Promise<GameProcess> {
-	if (target.pid !== undefined) {
-		if (!isAlive(target.pid)) throw new Error(`pid ${target.pid} is not a live process`)
-		return { pid: target.pid, mainClass: '' }
-	}
-	if (target.jdwpPort !== undefined) {
-		const port = target.jdwpPort
-		const listener = await listeningPid(port, signal)
-		if (listener !== undefined) {
-			if (isAlive(listener)) return { pid: listener, mainClass: '' }
-			throw new Error(`JDWP port ${port} is still bound by exited pid ${listener}`)
-		}
-		// Some systems have no netstat/ss/lsof available to us. Match the port
-		// against each game JVM's command line as a fallback, never as a guess.
-		const listed = parseJcmdList(await listProcesses(java, signal))
-		const candidates = listed.filter((process) => isGameMainClass(process.mainClass))
-		for (const candidate of candidates) {
-			const line = await commandLine(candidate.pid, java, signal).catch(() => '')
-			if (parseJdwpPort(line) === port) return candidate
-		}
-		throw new Error(
-			`no game JVM is listening on the JDWP port ${port} of this run: it may still be starting or may have exited. Wait for the game, or pass pid to name a JVM explicitly.`,
-		)
-	}
-	const listed = parseJcmdList(await listProcesses(java, signal))
-	const candidates = listed.filter((process) => isGameMainClass(process.mainClass))
-	if (ownWorkspace) {
-		const own = await ownWorkspaceFor(java, candidates, workspace, target.kind, signal)
-		if (own.only !== undefined) return own.only
-		const found = own.matches.length
-		const running =
-			candidates.length === 0
-				? 'no Minecraft JVM is running'
-				: found === 0
-					? `${candidates.length} Minecraft JVM(s) are running and none was launched from ${workspace}`
-					: `${found} game JVMs launched from ${workspace} are running`
-		const details = candidateDetails(
-			own.matches.length > 0 ? own.matches : await withCommandLines(candidates, java, signal),
-		)
-		throw new Error(
-			`${running}${details === '' ? '' : `\nCandidates:\n${details}`}\nPass pid to name a JVM, or stop the extra run.`,
-		)
-	}
-	try {
-		return pickGameProcess(candidates, target.kind)
-	} catch (ambiguous) {
-		// Several game JVMs of different projects: the one that was launched from
-		// this workspace is the one this call means, and only that one is used.
-		const own = await ownWorkspaceFor(java, candidates, workspace, target.kind, signal)
-		if (own.only !== undefined) return own.only
-		const details = candidateDetails(
-			own.matches.length > 0 ? own.matches : await withCommandLines(candidates, java, signal),
-		)
-		throw new Error(`${messageOf(ambiguous)}${details === '' ? '' : `\nCandidates:\n${details}`}`)
-	}
-}
-
-/**
- * The one candidate whose JVM command line names this workspace, if exactly one does.
- *
- * The command line is read only when process names alone are not enough: a
- * development run carries its project path in its class path or launch config.
- */
-async function ownWorkspaceFor(
-	java: string,
-	candidates: readonly GameProcess[],
-	workspace: string,
-	kind: Side | undefined,
-	signal?: AbortSignal,
-): Promise<{ only?: GameProcess; matches: Candidate[] }> {
-	const matches: Candidate[] = []
-	for (const candidate of candidates) {
-		const line = await commandLine(candidate.pid, java, signal).catch(() => '')
-		if (namesWorkspace(line, workspace)) matches.push({ ...candidate, commandLine: line })
-	}
-	// A development run is launched by an injector whose main class names neither
-	// side, so the side is only a preference: without a match, the workspace decides.
-	const bySide = matches.filter(
-		(candidate) => kind === undefined || sideOfProcess(candidate, candidate.commandLine) === kind,
+	const resolved = await findGameProcess(
+		java,
+		{
+			...(target.pid === undefined ? {} : { pid: target.pid }),
+			...(target.jdwpPort === undefined ? {} : { jdwpPort: target.jdwpPort }),
+			...(target.kind === undefined ? {} : { kind: target.kind }),
+			workspace,
+			ownWorkspace,
+		},
+		signal,
 	)
-	const pool = bySide.length > 0 ? bySide : matches
-	return { ...(pool.length === 1 ? { only: pool[0] } : {}), matches: pool }
-}
-
-async function withCommandLines(
-	candidates: readonly GameProcess[],
-	java: string,
-	signal?: AbortSignal,
-): Promise<Candidate[]> {
-	return Promise.all(
-		candidates.map(async (candidate) => ({
-			...candidate,
-			commandLine: await commandLine(candidate.pid, java, signal).catch(() => ''),
-		})),
-	)
-}
-
-/** Candidate details for a target failure: pid, side when the command line says it, and a clipped command. */
-function candidateDetails(candidates: readonly Candidate[]): string {
-	const lines = candidates.slice(0, 6).map((candidate) => {
-		const side = sideOfProcess(candidate, candidate.commandLine)
-		const jdwpPort = parseJdwpPort(candidate.commandLine)
-		const tags = [side ?? 'side unknown', ...(jdwpPort === undefined ? [] : [`JDWP ${jdwpPort}`])]
-		const command = candidate.commandLine.replace(/\s+/g, ' ').trim()
-		const clipped = command.slice(0, 240) + (command.length > 240 ? '…' : '')
-		return `  pid ${candidate.pid} · ${tags.join(' · ')} · ${candidate.mainClass}${clipped === '' ? '' : `\n    ${clipped}`}`
-	})
-	if (candidates.length > 6) lines.push(`  … ${candidates.length - 6} more`)
-	return lines.join('\n')
-}
-
-/** The process listening on a port, using the host's own connection table when it has one. */
-async function listeningPid(port: number, signal?: AbortSignal): Promise<number | undefined> {
-	const command = async (file: string, args: readonly string[]): Promise<string | undefined> => {
-		try {
-			const { stdout } = await execFileAsync(file, args, {
-				timeout: 10_000,
-				maxBuffer: 1 << 20,
-				windowsHide: true,
-				...(signal === undefined ? {} : { signal }),
-			})
-			return stdout
-		} catch (error) {
-			if (signal?.aborted) throw error
-			return undefined
-		}
-	}
-	if (process.platform === 'win32') {
-		const output = await command('netstat', ['-ano', '-p', 'tcp'])
-		return output === undefined ? undefined : listeningPidFromNetstat(output, port)
-	}
-	const bySs = async (): Promise<number | undefined> => {
-		const output = await command('ss', ['-ltnp'])
-		return output === undefined ? undefined : listeningPidFromSs(output, port)
-	}
-	const byLsof = async (): Promise<number | undefined> => {
-		const output = await command('lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-t'])
-		return output === undefined ? undefined : listeningPidFromLsof(output)
-	}
-	return process.platform === 'linux' ? ((await bySs()) ?? (await byLsof())) : ((await byLsof()) ?? (await bySs()))
+	return { pid: resolved.pid, mainClass: resolved.mainClass }
 }
 
 function failure(pid: number, side: Side, stage: ExecStage, result: string): Answer {

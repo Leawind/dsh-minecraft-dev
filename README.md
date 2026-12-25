@@ -23,7 +23,7 @@ Windows 下可在启动配置中开启“独立桌面”，使客户端在后台
 
 ## 环境与安装
 
-- 热重载、游戏内代码执行与帧缓冲截图需要本机安装完整 JDK。
+- 热重载、游戏内代码执行与帧缓冲截图需要本机安装完整 JDK。热重载还要求目标 JVM 已开启 JDWP：启动配置的 `debug: true` 会为 Gradle 任务注入，`command` 配置或手动启动的游戏需要自行加 `-agentlib:jdwp=...`。
 - 在 DeepSeek Harness 插件管理器中搜索安装 `dsh-minecraft-dev`；或克隆本仓库并执行 `pnpm install`，再在“添加插件”中选择本仓库目录。
 
 ## 许可

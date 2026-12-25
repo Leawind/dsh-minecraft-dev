@@ -4,7 +4,7 @@
  * A development run can be identified by the JDWP port its game JVM listens on
  * without asking `jcmd` to enumerate every JVM on the machine. The output of
  * `netstat`, `ss`, and `lsof` is parsed here; the host-specific command calls
- * stay in `exec-service.ts`.
+ * stay in `jvm.ts`.
  */
 
 /** The process listening on this port in `netstat -ano -p tcp` output. */

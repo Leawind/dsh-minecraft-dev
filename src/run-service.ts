@@ -357,7 +357,10 @@ export async function startConfig(
 	const startedAt = new Date()
 	const nonce = randomBytes(3).toString('hex')
 	const runId = `${config.id}-${startedAt.getTime()}-${nonce}`
-	const jdwpPort = config.debug === true ? claimJdwpPort(config.jdwpPort ?? DEFAULT_JDWP_PORT) : undefined
+	const jdwpPort =
+		config.debug === true && config.command === undefined
+			? claimJdwpPort(config.jdwpPort ?? DEFAULT_JDWP_PORT)
+			: undefined
 	const args = options.identity === undefined ? config.args : withIdentity(config.args, options.identity)
 	const quickPlay = options.quickPlay ?? config.quickPlay
 	const kind = configKind(config)
@@ -387,7 +390,11 @@ export async function startConfig(
 		// init script must too. Sharing the config's default file would let a second
 		// join overwrite the arguments before the first Gradle build reads them.
 		scriptFilePerRun =
-			config.debug === true || options.identity !== undefined || options.quickPlay !== undefined || marker !== undefined
+			config.task !== undefined &&
+			(jdwpPort !== undefined ||
+				options.identity !== undefined ||
+				options.quickPlay !== undefined ||
+				marker !== undefined)
 		const initScript = scriptFilePerRun ? initScriptPathOf(config.id, nonce) : initScriptPathOf(config.id)
 		const launch = launchFor(launchConfig, wrapper ?? '', initScript)
 

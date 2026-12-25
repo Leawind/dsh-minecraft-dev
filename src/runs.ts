@@ -418,6 +418,7 @@ export function initScriptFor(config: RunConfig, extra: { jvmArgs?: readonly str
 	// A raw command is not a Gradle JavaExec, so the Gradle init script never
 	// reaches its JVM.
 	if (config.command) return undefined
+	if (!config.task) throw new Error(`configuration ${config.id} has neither a task nor a command`)
 	// A dedicated server has no title screen to skip and rejects the client's
 	// flags, so quick play only ever reaches a client task — but the run's own
 	// arguments belong to whichever task it launches.
@@ -426,8 +427,9 @@ export function initScriptFor(config: RunConfig, extra: { jvmArgs?: readonly str
 			? []
 			: [...(config.kind === 'server' ? [] : quickPlayArgs(config.quickPlay)), ...(config.args ?? [])]
 	return runInitScript({
+		task: config.task,
 		...(config.debug === true ? { jdwpPort: config.jdwpPort ?? DEFAULT_JDWP_PORT } : {}),
-		...(programArgs.length === 0 ? {} : { programArgs, taskFilter: config.kind === 'server' ? 'server' : 'client' }),
+		...(programArgs.length === 0 ? {} : { programArgs }),
 		...(extra.jvmArgs === undefined || extra.jvmArgs.length === 0 ? {} : { extraJvmArgs: extra.jvmArgs }),
 	})
 }

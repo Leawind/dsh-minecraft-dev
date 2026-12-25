@@ -98,15 +98,28 @@ export interface ClassFile {
 export async function classFilesUnder(targets: readonly string[]): Promise<ClassFile[]> {
 	const files: ClassFile[] = []
 	for (const target of targets) await collect(target, target, true, files)
-	return files.sort((left, right) => left.name.localeCompare(right.name))
+	const sorted = files.sort((left, right) => left.name.localeCompare(right.name))
+	const byName = new Map<string, string>()
+	const unique: ClassFile[] = []
+	for (const file of sorted) {
+		const previous = byName.get(file.name)
+		if (previous !== undefined && previous !== file.path) {
+			throw new Error(`class "${file.name}" appears in more than one input: ${previous}, ${file.path}`)
+		}
+		if (previous === undefined) {
+			byName.set(file.name, file.path)
+			unique.push(file)
+		}
+	}
+	return unique
 }
 
 async function collect(target: string, root: string, isRoot: boolean, files: ClassFile[]): Promise<void> {
 	let info
 	try {
 		info = await stat(target)
-	} catch {
-		return
+	} catch (error) {
+		throw new Error(`cannot read class path ${target}: ${error instanceof Error ? error.message : String(error)}`)
 	}
 
 	if (info.isFile()) {
@@ -116,7 +129,7 @@ async function collect(target: string, root: string, isRoot: boolean, files: Cla
 		return
 	}
 
-	if (!info.isDirectory()) return
+	if (!info.isDirectory()) throw new Error(`class path ${target} is neither a file nor a directory`)
 	for (const entry of await readdir(target, { withFileTypes: true })) {
 		await collect(path.join(target, entry.name), root, false, files)
 	}
@@ -139,39 +152,67 @@ export function changedSince(files: readonly ClassFile[], sinceMs: number | unde
 	return files.filter((file) => file.modified >= sinceMs)
 }
 
-export type FailureKind = 'structural' | 'not-loaded' | 'other'
+export type RedefineKind = 'structural' | 'invalid-class' | 'not-loaded' | 'ambiguous' | 'failed'
 
-/** What a redefinition failure means for the developer. */
-export function classifyFailure(error: string): FailureKind {
-	if (/schema change|attempted to change|add\/remove|UnsupportedOperationException/i.test(error)) return 'structural'
-	if (/not loaded|class not loaded|NoClassDefFound/i.test(error)) return 'not-loaded'
-	return 'other'
+const REDEFINE_KINDS: readonly RedefineKind[] = ['structural', 'invalid-class', 'not-loaded', 'ambiguous', 'failed']
+
+function redefineKind(value: unknown): RedefineKind {
+	return typeof value === 'string' && (REDEFINE_KINDS as readonly string[]).includes(value)
+		? (value as RedefineKind)
+		: 'failed'
 }
 
 export interface RedefineOutcome {
 	class: string
 	ok: boolean
 	error?: string
-	kind?: FailureKind
+	kind?: RedefineKind
 }
 
-/** Reads the one-JSON-line-per-class output of the bundled helper. */
-export function parseRedefineOutput(stdout: string): RedefineOutcome[] {
-	const outcomes: RedefineOutcome[] = []
+/** One failed batch from a target where per-class retry is not safe. */
+export interface RedefineBatchFailure {
+	kind: RedefineKind
+	error: string
+}
+
+export interface RedefineReport {
+	results: RedefineOutcome[]
+	batch?: RedefineBatchFailure
+}
+
+/** Reads the structured JSON lines of the bundled helper. */
+export function parseRedefineReport(stdout: string): RedefineReport {
+	const results: RedefineOutcome[] = []
+	let batch: RedefineBatchFailure | undefined
 	for (const line of stdout.split(/\r?\n/)) {
 		const trimmed = line.trim()
 		if (!trimmed.startsWith('{')) continue
-		let parsed: { class?: unknown; ok?: unknown; error?: unknown }
+		let parsed: Record<string, unknown>
 		try {
-			parsed = JSON.parse(trimmed) as typeof parsed
+			parsed = JSON.parse(trimmed) as Record<string, unknown>
 		} catch {
 			continue
 		}
-		if (typeof parsed.class !== 'string' || typeof parsed.ok !== 'boolean') continue
-		const error = typeof parsed.error === 'string' ? parsed.error : undefined
-		outcomes.push({ class: parsed.class, ok: parsed.ok, ...(error ? { error, kind: classifyFailure(error) } : {}) })
+		if (parsed['batch'] === true) {
+			if (parsed['ok'] === false) {
+				batch = {
+					kind: redefineKind(parsed['kind']),
+					error: typeof parsed['error'] === 'string' ? parsed['error'] : 'batch redefinition failed',
+				}
+			}
+			continue
+		}
+		if (typeof parsed['class'] !== 'string' || typeof parsed['ok'] !== 'boolean') continue
+		const error = typeof parsed['error'] === 'string' ? parsed['error'] : undefined
+		const kind = parsed['ok'] ? undefined : redefineKind(parsed['kind'])
+		results.push({
+			class: parsed['class'],
+			ok: parsed['ok'],
+			...(kind === undefined ? {} : { kind }),
+			...(error === undefined ? {} : { error }),
+		})
 	}
-	return outcomes
+	return { results, ...(batch === undefined ? {} : { batch }) }
 }
 
 export interface TargetFacts {
@@ -179,22 +220,39 @@ export interface TargetFacts {
 	mixinAgent: boolean
 }
 
+/** Per-class retry is only safe on an ordinary HotSpot target. */
+export function retryPerClass(target: Pick<TargetFacts, 'enhanced' | 'mixinAgent'>): boolean {
+	return !target.enhanced && !target.mixinAgent
+}
+
 /**
  * What else needs reloading or restarting, so a call never implies more than it
- * did. Class redefinition cannot touch assets, datapacks, or initialization.
+ * did. Class redefinition cannot touch assets, datapacks, frame locals, or
+ * initialization.
  */
 export function reloadNotes(target: TargetFacts): string[] {
-	const notes: string[] = []
-	notes.push('资源包（模型、贴图、语言文件）不在类重定义范围内：在游戏里按 F3+T，或让客户端重载资源。')
-	notes.push('数据包（配方、标签、战利品表）不在类重定义范围内：在游戏里执行 /reload。')
+	const notes: string[] = [
+		'资源包（模型、贴图、语言文件）不在类重定义范围内：在游戏里按 F3+T，或让客户端重载资源。',
+		'数据包（配方、标签、战利品表）不在类重定义范围内：在游戏里执行 /reload。',
+		'重定义只影响之后的新调用；已经在栈上的方法帧继续执行旧字节码。',
+		'静态字段、实例字段和静态初始化不会因重定义而重置或重新执行；注册（方块、物品、事件）仍只在启动时生效。',
+		'static final 编译期常量会被内联到调用方；只重定义定义类可能不生效，需要连调用方一起重定义。',
+	]
 	if (!target.enhanced) {
 		notes.push(
 			'目标没有 -XX:+AllowEnhancedClassRedefinition：新增或删除字段、方法、改方法参数会失败，只能重定义方法体。该参数只被 JetBrains Runtime 接受，普通 JDK 会直接拒绝启动。',
 		)
+	} else {
+		notes.push(
+			'目标启用了 JBR 增强重定义，但结构变更只算 best-effort：lambda 捕获变化、C2、compact headers、Mixin 等都有崩溃或挂起报告。出现异常或超时后直接重启，不要反复重试；本次失败后不会逐类重试。',
+		)
 	}
-	if (!target.mixinAgent) {
-		notes.push('目标没有 Mixin 的 -javaagent：Mixin 类重定义后不会重新应用，改 Mixin 仍需重启游戏。')
+	if (target.mixinAgent) {
+		notes.push(
+			'检测到 Mixin agent：重定义时可能触发重新织入，但这条路径不保证可用，且有挂起/崩溃风险；修改 Mixin 后仍应重启。本次失败后不会逐类重试。',
+		)
+	} else {
+		notes.push('Mixin 织入不在类重定义保证范围内；目标没有检测到 Mixin agent，修改 Mixin 后仍需重启。')
 	}
-	notes.push('静态初始化块、注册（方块、物品、事件）只在启动时执行一次，改了这些必须重启。')
 	return notes
 }

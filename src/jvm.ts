@@ -8,10 +8,11 @@ import { exec, execFile } from 'node:child_process'
 import path from 'node:path'
 import { promisify } from 'node:util'
 import { fileURLToPath } from 'node:url'
+import { listeningPidFromLsof, listeningPidFromNetstat, listeningPidFromSs } from './listeners.ts'
 
 const execAsync = promisify(exec) as (
 	command: string,
-	options: { timeout?: number; maxBuffer?: number; signal?: AbortSignal },
+	options: { timeout?: number; maxBuffer?: number; cwd?: string; signal?: AbortSignal },
 ) => Promise<{ stdout: string; stderr: string }>
 
 const execFileAsync = promisify(execFile) as (
@@ -60,6 +61,37 @@ export function commandLine(pid: number, java: string, signal?: AbortSignal): Pr
 	return jcmd([String(pid), 'VM.command_line'], java, signal)
 }
 
+/** The process listening on a port, using the host's connection table when it exposes one. */
+export async function listeningPid(port: number, signal?: AbortSignal): Promise<number | undefined> {
+	const command = async (file: string, args: readonly string[]): Promise<string | undefined> => {
+		try {
+			const { stdout } = await execFileAsync(file, args, {
+				timeout: 10_000,
+				maxBuffer: 1 << 20,
+				windowsHide: true,
+				...(signal === undefined ? {} : { signal }),
+			})
+			return stdout
+		} catch (error) {
+			if (signal?.aborted) throw error
+			return undefined
+		}
+	}
+	if (process.platform === 'win32') {
+		const output = await command('netstat', ['-ano', '-p', 'tcp'])
+		return output === undefined ? undefined : listeningPidFromNetstat(output, port)
+	}
+	const bySs = async (): Promise<number | undefined> => {
+		const output = await command('ss', ['-ltnp'])
+		return output === undefined ? undefined : listeningPidFromSs(output, port)
+	}
+	const byLsof = async (): Promise<number | undefined> => {
+		const output = await command('lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-t'])
+		return output === undefined ? undefined : listeningPidFromLsof(output)
+	}
+	return process.platform === 'linux' ? ((await bySs()) ?? (await byLsof())) : ((await byLsof()) ?? (await bySs()))
+}
+
 /** The `java -version` banner of the chosen runtime. */
 export async function javaVersion(java: string, signal?: AbortSignal): Promise<string> {
 	try {
@@ -76,20 +108,49 @@ export async function javaVersion(java: string, signal?: AbortSignal): Promise<s
 	}
 }
 
+export interface CommandResult {
+	code: number
+	output: string
+	/** the timeout killed the command; its side effects may be incomplete */
+	timedOut: boolean
+}
+
+export interface RedefineResult {
+	code: number
+	stdout: string
+	stderr: string
+	/** the helper was killed while waiting on the target JVM */
+	timedOut: boolean
+}
+
+/** Whether a child-process failure was killed by our timeout rather than by the process itself. */
+function wasTimedOut(error: unknown): boolean {
+	const failure = error as { killed?: boolean; code?: unknown }
+	return failure.killed === true && failure.code !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'
+}
+
 /** Runs a shell command the caller supplied, such as a Gradle build. */
-export async function runCommand(command: string, signal?: AbortSignal): Promise<{ code: number; output: string }> {
+export async function runCommand(
+	command: string,
+	options: { cwd?: string; signal?: AbortSignal } = {},
+): Promise<CommandResult> {
 	try {
 		const { stdout, stderr } = await execAsync(command, {
 			timeout: 15 * 60_000,
 			maxBuffer: MAX_BUFFER,
-			...(signal ? { signal } : {}),
+			...(options.cwd === undefined ? {} : { cwd: options.cwd }),
+			...(options.signal ? { signal: options.signal } : {}),
 		})
-		return { code: 0, output: `${stdout}\n${stderr}`.trim() }
+		return { code: 0, output: `${stdout}\n${stderr}`.trim(), timedOut: false }
 	} catch (error) {
-		if (signal?.aborted) throw error
+		if (options.signal?.aborted) throw error
 		const failure = error as { code?: number | string; stdout?: string; stderr?: string; message?: string }
 		const code = typeof failure.code === 'number' ? failure.code : 1
-		return { code, output: `${failure.stdout ?? ''}\n${failure.stderr ?? failure.message ?? ''}`.trim() }
+		return {
+			code,
+			output: `${failure.stdout ?? ''}\n${failure.stderr ?? failure.message ?? ''}`.trim(),
+			timedOut: wasTimedOut(error),
+		}
 	}
 }
 
@@ -103,25 +164,26 @@ export async function redefineClasses(
 	java: string,
 	port: number,
 	entries: ReadonlyArray<{ name: string; path: string }>,
-	signal?: AbortSignal,
-): Promise<{ code: number; stdout: string; stderr: string }> {
-	const args = ['--add-modules', 'jdk.jdi', helperPath(), String(port)]
+	options: { retry: boolean; signal?: AbortSignal },
+): Promise<RedefineResult> {
+	const args = ['--add-modules', 'jdk.jdi', helperPath(), String(port), options.retry ? 'retry' : 'once']
 	for (const entry of entries) args.push(entry.name, entry.path)
 	try {
 		const { stdout, stderr } = await execFileAsync(java, args, {
 			timeout: TOOL_TIMEOUT_MS,
 			maxBuffer: MAX_BUFFER,
 			windowsHide: true,
-			...(signal ? { signal } : {}),
+			...(options.signal ? { signal: options.signal } : {}),
 		})
-		return { code: 0, stdout, stderr }
+		return { code: 0, stdout, stderr, timedOut: false }
 	} catch (error) {
-		if (signal?.aborted) throw error
+		if (options.signal?.aborted) throw error
 		const failure = error as { code?: number; stdout?: string; stderr?: string; message?: string }
 		return {
 			code: typeof failure.code === 'number' ? failure.code : 1,
 			stdout: failure.stdout ?? '',
 			stderr: failure.stderr ?? failure.message ?? '',
+			timedOut: wasTimedOut(error),
 		}
 	}
 }

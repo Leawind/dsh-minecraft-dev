@@ -102,48 +102,44 @@ export function quickPlayArgs(quickPlay: QuickPlay | undefined): string[] {
 	return args
 }
 
-/**
- * Which JavaExec tasks receive the client arguments.
- *
- * Loom calls its task `runClient`, ModDevGradle `runClient` too; both are per
- * source set, so the name is matched rather than compared. A server task must not
- * get client flags — the dedicated server rejects them.
- */
-export function isClientTask(taskName: string, filter?: string): boolean {
-	return new RegExp(filter ?? 'client', 'i').test(taskName)
-}
-
 /** Quote one argument for the Gradle init script's Groovy string literal. */
 function quote(value: string): string {
 	return `'${value.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`
 }
 
 /**
- * The init script a run is started with: ANSI-coloured logs, plus JDWP when
- * asked for and quick-play arguments when the run enters a world.
+ * The init script a run is started with: ANSI-coloured logs, JDWP when asked
+ * for, and extra JVM/program arguments for the one configured Gradle task.
  *
- * They go through `tasks.withType(JavaExec).configureEach`, which runs after the
- * build has configured the task, so a later `args(...)` call in the build cannot
- * silently drop them — and an init script is the only way in, because the run's
- * own command line belongs to Gradle.
+ * A run's command line belongs to Gradle, so these have to be injected inside
+ * the build. The guard names the exact task: configuring every JavaExec would
+ * also give JDWP, title markers, and quick-play flags to unrelated JavaExec
+ * tasks the build happens to configure or run.
  */
 export function runInitScript(options: {
+	task: string
 	jdwpPort?: number
 	programArgs?: readonly string[]
-	taskFilter?: string
 	extraJvmArgs?: readonly string[]
 }): string {
+	const task = options.task.trim()
+	if (task === '') throw new Error('a run init script needs a task')
+	const guard = task.startsWith(':')
+		? `path == ${quote(task)}`
+		: task.includes(':')
+			? `path == ${quote(`:${task}`)}`
+			: `name == ${quote(task)}`
 	const lines = ['// Generated for one run by dsh-minecraft-dev; rewritten on every start.']
 	const programArgs = options.programArgs ?? []
 	// Fabric Loom's generated log4j2 layout defaults `disableAnsi` to true and
 	// only turns it off for IDE projects run with a rich console. Since this run's
 	// stdout is a pipe (and Gradle runs with --console=plain), the game's own
 	// logger would otherwise strip the ANSI styling before it reaches the log.
-	const conditions: string[] = [`        jvmArgs '-Dfabric.log.disableAnsi=false'`]
-	for (const arg of options.extraJvmArgs ?? []) conditions.push(`        jvmArgs ${quote(arg)}`)
+	const conditions: string[] = [`            jvmArgs '-Dfabric.log.disableAnsi=false'`]
+	for (const arg of options.extraJvmArgs ?? []) conditions.push(`            jvmArgs ${quote(arg)}`)
 	if (options.jdwpPort !== undefined)
 		conditions.push(
-			`        jvmArgs '-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=127.0.0.1:${options.jdwpPort}'`,
+			`            jvmArgs '-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=127.0.0.1:${options.jdwpPort}'`,
 		)
 	if (programArgs.length > 0) {
 		// A command-line argument provider, not `args`: a run task may be configured
@@ -151,22 +147,20 @@ export function runInitScript(options: {
 		// and the main class lives in it), while providers are appended afterwards and
 		// nothing clears them.
 		const list = programArgs.map(quote).join(', ')
-		// `==~` is a whole-string match in Groovy, so the filter needs its own
-		// wildcards: `/client/` alone never matches `runClient`.
-		const guard = options.taskFilter === undefined ? 'true' : `(name ==~ /(?i).*${options.taskFilter}.*/)`
 		conditions.push(
 			[
-				`        if (${guard}) argumentProviders.add(new CommandLineArgumentProvider() {`,
-				`            Iterable<String> asArguments() { return [ ${list} ] }`,
-				'        })',
+				'            argumentProviders.add(new CommandLineArgumentProvider() {',
+				`                Iterable<String> asArguments() { return [ ${list} ] }`,
+				'            })',
 			].join(String.fromCharCode(10)),
 		)
 	}
-	if (conditions.length === 0) return `${lines.join('\n')}\n`
 	return `${lines.join('\n')}
 allprojects {
     tasks.withType(JavaExec).configureEach {
+        if (${guard}) {
 ${conditions.join('\n')}
+        }
     }
 }
 `

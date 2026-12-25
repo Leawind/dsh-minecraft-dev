@@ -195,11 +195,17 @@ test('mc_run starts a config by file stem even when a sibling file is invalid', 
 	const workspace = path.join(root, 'project')
 	await mkdir(workspace, { recursive: true })
 	await writeExitWrapper(workspace)
+	await writeFile(path.join(workspace, 'sleepy.cjs'), 'setTimeout(() => {}, 30000)\n', 'utf8')
 	const dir = runsDir(workspace)
 	await mkdir(dir, { recursive: true })
 	await writeFile(
 		path.join(dir, 'good.json'),
 		JSON.stringify({ task: ':client:runClient', windowTitle: false }),
+		'utf8',
+	)
+	await writeFile(
+		path.join(dir, 'raw.json'),
+		JSON.stringify({ command: 'node sleepy.cjs', debug: true, windowTitle: false }),
 		'utf8',
 	)
 	await writeFile(path.join(dir, 'broken.json'), '{', 'utf8')
@@ -226,6 +232,14 @@ test('mc_run starts a config by file stem even when a sibling file is invalid', 
 	} as never)) as { run?: { config_id?: string } }
 	assert.equal(started.run?.config_id, 'good')
 	await runTool.execute({ action: 'stop', workspace, id: 'good' }, { signal: AbortSignal.timeout(10_000) } as never)
+
+	// A raw command is not a Gradle JavaExec, so `debug` must not record or
+	// reserve a JDWP port that nothing was ever injected with.
+	const raw = (await runTool.execute({ action: 'start', workspace, id: 'raw' }, {
+		signal: AbortSignal.timeout(30_000),
+	} as never)) as { run?: { jdwp_port?: number; run_id?: string; alive?: boolean } }
+	assert.equal(raw.run?.jdwp_port, undefined)
+	await runTool.execute({ action: 'stop', workspace, id: 'raw' }, { signal: AbortSignal.timeout(10_000) } as never)
 
 	for (const action of ['list', 'save', 'delete']) {
 		await assert.rejects(

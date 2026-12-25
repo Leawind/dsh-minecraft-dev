@@ -34,7 +34,7 @@ export function apply(ctx: Context): void {
 	const when = createToolGate(ctx)
 	registerVersionTools(ctx, when)
 	registerJavaTools(ctx, when)
-	registerHotReloadTools(ctx, when)
+	registerHotReloadTools(ctx, defaultWorkspace(ctx), when)
 	registerRunTools(ctx, defaultWorkspace(ctx), when)
 	registerRunRoutes(ctx, {
 		workspaceOfSession: (sessionId) => sessionWorkspace(ctx, sessionId),
