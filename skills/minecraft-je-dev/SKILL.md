@@ -16,6 +16,7 @@ description: Use when working on a mod of Minecraft: Java Edition.
 - 做生态级选型——加载器、许可证、源码托管、发布平台、CI 自动发布、文档发布或多版本方案时，读 [ecosystem.md](references/ecosystem.md)。
 - 用 mod-publish-plugin 发布到 Modrinth 或 CurseForge、配置发布元数据或排查上传失败时，读 [publishing.md](references/publishing.md)。
 - 设计或重构模组架构——模块划分、多加载器策略、跨平台抽象、入口与构建发布结构时，读 [mod-architecture.md](references/mod-architecture.md)。
+- 添加游戏命令、自定义命令参数类型、参数补全同步时，读 [commands.md](references/commands.md)。
 
 ## 实践参考
 
