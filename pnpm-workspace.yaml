@@ -1,0 +1,12 @@
+# esbuild 的平台二进制由 postinstall 下载，构建客户端半部需要它
+allowBuilds:
+  esbuild: true
+minimumReleaseAgeExclude:
+  - '@deepseek-ai/dsh-brand@0.2.2-rc.5'
+  - '@deepseek-ai/dsh-client-ui-primitives@0.2.2-rc.5'
+  - '@deepseek-ai/dsh-error@0.2.2-rc.5'
+  - '@deepseek-ai/dsh-llm@0.2.2-rc.5'
+  - '@deepseek-ai/dsh-timeout@0.2.2-rc.5'
+  - '@deepseek-ai/dsh-typert-protocol@0.2.2-rc.5'
+  - '@deepseek-ai/dsh-util-crypto@0.2.2-rc.5'
+  - '@deepseek-ai/dsh-util-values@0.2.2-rc.5'

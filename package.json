@@ -1,0 +1,89 @@
+{
+  "name": "dsh-minecraft-dev",
+  "version": "0.1.0",
+  "description": "Minecraft: Java Edition mod development tooling for DeepSeek Harness.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "dsh": ">=0.2.2-rc.5 <0.3.0-0",
+    "node": ">=24.9.0"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "deepseek-harness-plugin",
+    "dsh",
+    "dsh-plugin",
+    "cordis",
+    "minecraft",
+    "minecraft-mod",
+    "modding",
+    "fabric",
+    "neoforge",
+    "stonecutter",
+    "mixin"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Leawind/dsh-minecraft-dev.git"
+  },
+  "main": "src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./locale/*.json": "./locale/*.json",
+    "./package.json": "./package.json",
+    "./client": "./client/client.js"
+  },
+  "files": [
+    "src",
+    "client",
+    "skills",
+    "hotswap",
+    "exec",
+    "locale",
+    "cordis.yml",
+    "README.md"
+  ],
+  "scripts": {
+    "typecheck": "tsc -p . --noEmit",
+    "build": "node esbuild.ts",
+    "dev": "node esbuild.ts --watch",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "test": "node esbuild.ts && node test/smoke.ts && node --test \"test/*.test.ts\"",
+    "prepack": "pnpm run build",
+    "prepare": "pnpm run build"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": [
+        "./cordis.yml"
+      ]
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "external": [
+        "react",
+        "react-dom"
+      ],
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-sidebar-right"
+      ]
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "~4.1.0",
+    "@deepseek-ai/dsh-tools": "0.2.2-rc.5"
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "~4.1.0",
+    "@deepseek-ai/dsh-tools": "0.2.2-rc.5",
+    "@types/node": "^24.0.0",
+    "@types/react": "^18.3.12",
+    "esbuild": "^0.28.2",
+    "prettier": "^3.9.10",
+    "typescript": "^5.9.0"
+  }
+}

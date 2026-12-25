@@ -1,0 +1,51 @@
+name: Publish
+
+on:
+  workflow_dispatch:
+    inputs:
+      npm-tag:
+        description: npm dist-tag
+        required: false
+        default: latest
+        type: string
+      dry-run:
+        description: 只演练，不上传也不打 tag
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  id-token: write
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm test
+      - name: 配置 git 身份
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+      - name: 发布
+        run: npm publish --access public --tag "${{ inputs.npm-tag }}" --provenance --ignore-scripts ${{ inputs.dry-run && '--dry-run' || '' }}
+      - name: 创建 tag
+        if: ${{ inputs.dry-run != true }}
+        run: |
+          version=$(node -p "require('./package.json').version")
+          git tag "dsh-minecraft-dev/v$version"
+          git push origin "dsh-minecraft-dev/v$version"

@@ -1,0 +1,38 @@
+# node
+node_modules/
+.pnpm-store/
+*.log
+
+# 构建产物：客户端半部由 esbuild 生成到 client/，不提交
+/client/
+
+# AI Tools
+/.ai/
+.agents/
+.claude/
+.clinerules/
+.codebuddy/
+.codex/
+.cursorrules/
+.devin/
+.kilo/
+.kilocode/
+.lingma/
+.marscode/
+.mimocode/
+.opencode/
+.qoder/
+.trae/
+.windsurf/
+.zcode/
+
+# idea / vscode
+.idea/
+.vscode/
+
+# os / secrets
+.DS_Store
+Thumbs.db
+.env
+.env.*
+!.env.example
