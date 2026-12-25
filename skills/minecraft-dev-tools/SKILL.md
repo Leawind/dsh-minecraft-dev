@@ -5,8 +5,6 @@ description: Use when launching, testing, inspecting, or hot-reloading a Minecra
 
 # 本插件工具
 
-加载本技能后，本插件的工具从下一步起可用：`mc_versions`、`mc_java`、`mc_run`、`mc_hotswap`。
-
 ## 何时用哪个
 
 | 需求                                      | 工具                                                   |
