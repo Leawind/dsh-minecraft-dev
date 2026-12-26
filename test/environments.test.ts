@@ -176,6 +176,12 @@ test('a server keeps running while clients join, leave and rejoin by identity', 
 	assert.notEqual(joinedBob.run.runId, joinedAlice.run.runId)
 	assert.equal(joinedBob.run.identity, 'Bob')
 
+	for (const joined of [joinedAlice, joinedBob]) {
+		const record = findRun(joined.run.runId)
+		assert.equal(record?.environmentServerRunId, first.server.runId)
+		assert.ok((record?.environmentServerLogOffset ?? -1) >= 0)
+	}
+
 	const joinedAgain = await joinEnvironment(workspace, 'test', 'Alice', 'agent', 10_000)
 	assert.equal(joinedAgain.existing, true)
 	assert.equal(joinedAgain.run.runId, joinedAlice.run.runId)

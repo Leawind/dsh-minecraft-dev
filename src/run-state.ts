@@ -29,6 +29,10 @@ export interface RunRecord {
 	environmentId?: string
 	/** the player identity a client run joined with */
 	identity?: string
+	/** the environment server this client joined, for its login diagnostics */
+	environmentServerRunId?: string
+	/** the environment server's log size before this client started */
+	environmentServerLogOffset?: number
 	/** the game directory the run writes into, when it was resolved */
 	gameDir?: string
 	/** the inactive Windows desktop holding a run's window, when isolated */
@@ -86,6 +90,16 @@ function recordOf(raw: unknown): RunRecord | undefined {
 	if (value.origin === 'agent' || value.origin === 'ui') record.origin = value.origin
 	if (typeof value.environmentId === 'string' && value.environmentId !== '') record.environmentId = value.environmentId
 	if (typeof value.identity === 'string' && value.identity !== '') record.identity = value.identity
+	if (typeof value.environmentServerRunId === 'string' && value.environmentServerRunId !== '') {
+		record.environmentServerRunId = value.environmentServerRunId
+	}
+	if (
+		typeof value.environmentServerLogOffset === 'number' &&
+		Number.isInteger(value.environmentServerLogOffset) &&
+		value.environmentServerLogOffset >= 0
+	) {
+		record.environmentServerLogOffset = value.environmentServerLogOffset
+	}
 	if (typeof value.jdwpPort === 'number' && Number.isInteger(value.jdwpPort) && value.jdwpPort > 0) {
 		record.jdwpPort = value.jdwpPort
 	}

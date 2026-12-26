@@ -833,6 +833,7 @@ test('a crash is read from the log, with the report path when it names one', asy
 	const readiness = readReadiness(log)
 	assert.equal(readiness.crashed, true)
 	assert.equal(readiness.errorLines, 1)
+	assert.match(readiness.lastError ?? '', /Exception in thread "Render thread"/)
 	assert.ok((readiness.crashReport ?? '').endsWith('-client.txt'), readiness.crashReport)
 	// A crash is never a normal exit, whatever the process ends up returning.
 	assert.equal(outcomeOf(readiness, true, undefined, null), 'failed')
@@ -863,6 +864,21 @@ test('a wait that expires is incomplete, not a failure', async () => {
 	assert.equal(outcomeOf(early, false, undefined, 0), 'completed')
 	assert.equal(outcomeOf(early, false, undefined, 1), 'failed')
 	assert.equal(outcomeOf(early, true, undefined, null), 'running')
+	// A rejected login has already failed its purpose while the process is alive.
+	assert.equal(
+		outcomeOf({ ...early, blocked: 'You are not white-listed on this server!' }, true, 'in-world', null),
+		'failed',
+	)
+	// Reaching the requested phase before a later disconnect still completes it.
+	assert.equal(
+		outcomeOf(
+			{ ...early, phase: 'in-world', blocked: 'You are not white-listed on this server!' },
+			true,
+			'in-world',
+			null,
+		),
+		'ready',
+	)
 })
 
 test('the config file carries the world it opens and refuses half of it', async () => {

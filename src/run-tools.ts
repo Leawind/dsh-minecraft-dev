@@ -38,6 +38,7 @@ import { dataDir, isWindowDimension, usesIsolatedDesktop } from './runs.ts'
 import { captureWindow, chooseShotChannel, readCapture, type ShotChannel } from './capture.ts'
 import { rconCommand } from './rcon.ts'
 import { execInGame, commandInGame } from './exec-service.ts'
+import { workingDirectoryOf } from './services.ts'
 import { tailOf } from './exec.ts'
 import type { ToolGate } from './activation.ts'
 import { captureInGame } from './game-shot.ts'
@@ -80,6 +81,8 @@ function runRowOf(state: Awaited<ReturnType<typeof runStateOf>>) {
 		crashed: readiness.crashed,
 		...(readiness.crashReport === undefined ? {} : { crash_report: readiness.crashReport }),
 		error_lines: readiness.errorLines,
+		...(readiness.lastError === undefined ? {} : { last_error: readiness.lastError }),
+		...(readiness.blocked === undefined ? {} : { blocked: readiness.blocked }),
 		...(run.exitCode === undefined || run.exitCode === null ? {} : { exit_code: run.exitCode }),
 	}
 }
@@ -173,6 +176,8 @@ const OUTPUT_SCHEMA = schema({
 					crashed: { type: 'boolean', required: true },
 					crash_report: { type: 'string' },
 					error_lines: { type: 'integer', required: true },
+					last_error: { type: 'string' },
+					blocked: { type: 'string' },
 					exit_code: { type: 'integer' },
 				},
 			},
@@ -379,6 +384,8 @@ export function registerRunTools(ctx: Context, defaultWorkspace: string | undefi
 							lines.push(`  ${run.run_id} · pid ${run.pid}${member} · ${where} · ${ending}`)
 							if (run.crash_report !== undefined) lines.push(`    crash report: ${run.crash_report}`)
 							if (run.error_lines > 0) lines.push(`    ${run.error_lines} ERROR line(s)`)
+							if (run.blocked !== undefined) lines.push(`    blocked: ${run.blocked}`)
+							if (run.last_error !== undefined) lines.push(`    last error: ${run.last_error}`)
 						}
 					}
 					if (value.logs) {
@@ -450,7 +457,10 @@ export function registerRunTools(ctx: Context, defaultWorkspace: string | undefi
 			},
 			async execute(args, exec) {
 				exec.signal.throwIfAborted()
-				const workspace = (typeof args.workspace === 'string' && args.workspace.trim()) || fallback
+				const workspace =
+					(typeof args.workspace === 'string' && args.workspace.trim()) ||
+					workingDirectoryOf(ctx, exec.agent) ||
+					fallback
 				if (!workspace) {
 					throw new Error(
 						'workspace is required: pass the absolute workspace path, or run from a session with a working directory',
@@ -539,7 +549,9 @@ export function registerRunTools(ctx: Context, defaultWorkspace: string | undefi
 						timeoutMs: seconds * 1000,
 					})
 					for (const watch of watches) notes.push(`阶段 ${watch.phase}：后台任务 ${watch.jobId}`)
-					notes.push('阶段到达、超时或进程结束时会通过后台任务通知；可用 job_kill 取消。')
+					notes.push(
+						'阶段到达、超时或进程结束时会通过后台任务通知；可用 job_kill 取消。订阅后本轮即可结束，等通知再继续；不要立即用 job_output(wait) 把等待变回同步阻塞。',
+					)
 					return { action, workspace, run: startedRun(runView(record)), notes }
 				}
 

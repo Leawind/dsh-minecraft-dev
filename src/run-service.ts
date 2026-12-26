@@ -15,6 +15,7 @@ import { access, appendFile, readFile, mkdir, readdir, rm, writeFile } from 'nod
 import path from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { promisify } from 'node:util'
+import { parseAnsi } from './ansi.ts'
 import {
 	LOADER_CONFIG_FILES,
 	loaderOf,
@@ -319,6 +320,8 @@ export interface StartOptions {
 	quickPlay?: QuickPlay
 	/** server port to write into server.properties before the server reads it */
 	serverPort?: number
+	/** the environment server a client is joining, and its log position before launch */
+	environmentServer?: { runId: string; logOffset: number }
 }
 
 /** Replace a stored --username option with the identity for this launch. */
@@ -510,6 +513,12 @@ export async function startConfig(
 			kind,
 			...(options.environmentId === undefined ? {} : { environmentId: options.environmentId }),
 			...(options.identity === undefined ? {} : { identity: options.identity }),
+			...(options.environmentServer === undefined
+				? {}
+				: {
+						environmentServerRunId: options.environmentServer.runId,
+						environmentServerLogOffset: options.environmentServer.logOffset,
+					}),
 			...(provisioned === undefined ? {} : { gameDir: provisioned.gameDir }),
 			...(desktop === undefined ? {} : { desktop }),
 			...(rcon === undefined ? {} : { rcon }),
@@ -635,6 +644,51 @@ export async function sendRunCommand(
 /** How much of a log a status read looks at; a crash happens at the end anyway. */
 const READINESS_BYTES = 512 * 1024
 
+function cleanLogLine(line: string): string {
+	return parseAnsi(line)
+		.map((span) => span.text)
+		.join('')
+}
+
+/**
+ * The reason a server rejected one identity in the log slice after a client
+ * started. Server-side disconnect reasons are the only place a whitelist
+ * rejection appears; the client's own log stops at "Connecting to".
+ */
+function loginRejectionIn(log: string, identity: string): string | undefined {
+	const escaped = identity.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+	const disconnecting = new RegExp(`\\bDisconnecting ${escaped} \\([^)]*\\): (.+)$`)
+	const lostConnection = new RegExp(`(?:^|[\\s\\]])${escaped} \\([^)]*\\) lost connection: (.+)$`)
+	let reason: string | undefined
+	for (const raw of log.split(/\r?\n/)) {
+		const line = cleanLogLine(raw).trim()
+		const match = disconnecting.exec(line) ?? lostConnection.exec(line)
+		if (match?.[1] !== undefined && match[1].trim() !== '') reason = match[1].trim()
+	}
+	return reason
+}
+
+async function environmentLoginBlock(record: RunRecord): Promise<string | undefined> {
+	if (
+		record.kind !== 'client' ||
+		record.identity === undefined ||
+		record.environmentServerRunId === undefined ||
+		record.environmentServerLogOffset === undefined
+	) {
+		return undefined
+	}
+	const server = findRun(record.environmentServerRunId)
+	if (server === undefined) return undefined
+	let raw: Buffer
+	try {
+		raw = await readFile(server.logPath)
+	} catch {
+		return undefined
+	}
+	const offset = record.environmentServerLogOffset <= raw.length ? record.environmentServerLogOffset : 0
+	return loginRejectionIn(raw.subarray(offset).toString('utf8'), record.identity)
+}
+
 /** Where one run is, folded from its log. An unreadable log is simply empty. */
 export async function readinessOf(record: RunRecord): Promise<Readiness> {
 	let text = ''
@@ -666,6 +720,10 @@ export interface RunState {
  */
 export async function runStateOf(record: RunRecord, wanted?: Phase): Promise<RunState> {
 	const readiness = await readinessOf(record)
+	if (readiness.blocked === undefined) {
+		const blocked = await environmentLoginBlock(record)
+		if (blocked !== undefined) readiness.blocked = blocked
+	}
 	const alive = isAlive(record.pid)
 	const outcome = outcomeOf(readiness, alive, wanted, record.exitCode ?? null, record.kind)
 	return { run: runView(record), readiness, outcome, ...(wanted === undefined ? {} : { wanted }) }

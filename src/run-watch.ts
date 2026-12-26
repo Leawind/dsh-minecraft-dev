@@ -170,6 +170,13 @@ async function watchUntil(
 				result: `run ${record.runId} is still ${state.outcome} after ${seconds}s (${stateFacts(record, state)}).`,
 			}
 		}
+		if (state.readiness.blocked !== undefined && !state.readiness.crashed) {
+			return {
+				status: 'failed',
+				detail: `blocked before ${target.phase}: ${state.readiness.blocked}`,
+				result: `run ${record.runId} was blocked before reaching ${target.phase}: ${state.readiness.blocked} (${stateFacts(record, state)}).`,
+			}
+		}
 		const crashed = state.readiness.crashReport !== undefined
 		const reason = crashed ? 'crashed' : state.outcome === 'failed' ? 'failed' : 'ended'
 		return {
@@ -189,5 +196,9 @@ async function watchUntil(
 function stateFacts(record: RunRecord, state: RunState): string {
 	const progress =
 		record.kind === 'server' ? `serverReady=${state.readiness.serverReady}` : `phase=${state.readiness.phase ?? 'none'}`
-	return `${progress}, outcome=${state.outcome}, alive=${state.run.alive ? 'yes' : 'no'}`
+	const facts = [progress, `outcome=${state.outcome}`, `alive=${state.run.alive ? 'yes' : 'no'}`]
+	if (state.readiness.errorLines > 0) facts.push(`errors=${state.readiness.errorLines}`)
+	if (state.readiness.lastError !== undefined) facts.push(`lastError=${JSON.stringify(state.readiness.lastError)}`)
+	if (state.readiness.blocked !== undefined) facts.push(`blocked=${JSON.stringify(state.readiness.blocked)}`)
+	return facts.join(', ')
 }

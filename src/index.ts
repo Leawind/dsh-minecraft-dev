@@ -138,15 +138,10 @@ function workspaceRecords(ctx: Context): readonly WorkspaceGroupMember[] {
 	}
 }
 
-/** The host's default working directory, which a run config falls back to. */
+/** The deployment default working directory, for calls that carry no Session. */
 function defaultWorkspace(ctx: Context): string | undefined {
-	const get = (ctx as unknown as { get?: (name: string) => unknown }).get
-	if (typeof get !== 'function') return undefined
-	const service = get.call(ctx, 'workingDirectory')
-	if (typeof service === 'string') return service
-	if (service !== null && typeof service === 'object') {
-		const value = (service as { path?: unknown }).path
-		if (typeof value === 'string') return value
-	}
-	return undefined
+	const service = serviceOf<{ defaultDirectory?: unknown }>(ctx, 'workingDirectory')
+	return typeof service?.defaultDirectory === 'string' && service.defaultDirectory !== ''
+		? service.defaultDirectory
+		: undefined
 }

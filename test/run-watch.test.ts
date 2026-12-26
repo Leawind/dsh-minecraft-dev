@@ -214,6 +214,36 @@ test('a watch that times out reports the current phase', async (context) => {
 	assert.match(outcome.result ?? '', /phase=none/)
 })
 
+test('a login rejection ends an in-world watch with the server reason', async (context) => {
+	const client = await createRun('client')
+	const server = await createRun('server')
+	const jobs = withJobs(context, client.root)
+	cleanup(context, server.root)
+	server.record.environmentId = 'probe'
+	client.record.environmentId = 'probe'
+	client.record.identity = 'ProbePlayer'
+	client.record.environmentServerRunId = server.record.runId
+	client.record.environmentServerLogOffset = 0
+	await writeFile(client.log, '[12:00:00] [Render thread/INFO]: Connecting to 127.0.0.1, 25565\n', 'utf8')
+	await writeFile(
+		server.log,
+		'[12:00:01] [Server thread/INFO] (Minecraft) Disconnecting ProbePlayer (/127.0.0.1:2): You are not white-listed on this server!\n',
+		'utf8',
+	)
+	const watch = registerRunWatches({
+		registry: jobs,
+		owner: 'session-1',
+		record: client.record,
+		targets: watchTargetsOf('client', ['in-world']),
+		timeoutMs: 5_000,
+	})[0]
+	assert.ok(watch)
+	const outcome = await within(jobs.jobs.get(watch.jobId)!.hooks.done, 2_000)
+	assert.equal(outcome.status, 'failed')
+	assert.match(outcome.detail ?? '', /blocked before in-world: You are not white-listed/)
+	assert.match(outcome.result ?? '', /was blocked before reaching in-world: You are not white-listed/)
+})
+
 test('a failed multi-phase registration rolls back the watches it started', async (context) => {
 	const { root, record } = await createRun()
 	const jobs = withJobs(context, root)

@@ -21,6 +21,7 @@ import {
 import { findGameProcess } from './game-target.ts'
 import { commandLine, redefineClasses, resolveJava, runCommand } from './jvm.ts'
 import { findRun, type RunRecord } from './run-state.ts'
+import { workingDirectoryOf } from './services.ts'
 import type { ToolGate } from './activation.ts'
 
 interface Target {
@@ -292,7 +293,7 @@ export function registerHotReloadTools(ctx: Context, defaultWorkspace: string | 
 				const workspace = effectiveWorkspace(
 					typeof args.workspace === 'string' ? args.workspace : undefined,
 					runRecord,
-					defaultWorkspace,
+					workingDirectoryOf(ctx, exec.agent) ?? defaultWorkspace,
 				)
 
 				const command = typeof args.compile === 'string' ? args.compile.trim() : ''

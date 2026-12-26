@@ -4,6 +4,7 @@
  * carrying an environment id and a persistent player identity.
  */
 
+import { stat } from 'node:fs/promises'
 import {
 	normalizePlayerName,
 	parseServerAddress,
@@ -16,7 +17,7 @@ import {
 import { activeRunOf, isAlive, listRuns, findRun } from './run-state.ts'
 import { findConfig, runStateOf, runView, startConfig, stopConfig, waitForPhase, type RunView } from './run-service.ts'
 import { configKind } from './runs.ts'
-import type { RunOrigin } from './run-state.ts'
+import type { RunOrigin, RunRecord } from './run-state.ts'
 
 /** One player identity in an environment and its newest client run, if any. */
 export interface EnvironmentClientView {
@@ -235,7 +236,7 @@ async function joinEnvironmentByMode(
 }
 
 /** A ready server the client may connect to now; never start or wait for one. */
-async function requireReadyServer(workspace: string, environment: RunEnvironment): Promise<void> {
+async function requireReadyServer(workspace: string, environment: RunEnvironment): Promise<RunRecord> {
 	if (environment.server === undefined) throw new Error(`environment "${environment.id}" has no server`)
 	const live = [...runsOfEnvironment(workspace, environment.id)]
 		.reverse()
@@ -250,6 +251,16 @@ async function requireReadyServer(workspace: string, environment: RunEnvironment
 		throw new Error(
 			`environment "${environment.id}" server ${live.runId} is not ready; watch its ready phase before joining`,
 		)
+	}
+	return live
+}
+
+/** Mark where the server log stood before a client started, for login diagnostics. */
+async function serverTraceOf(record: RunRecord): Promise<{ runId: string; logOffset: number } | undefined> {
+	try {
+		return { runId: record.runId, logOffset: (await stat(record.logPath)).size }
+	} catch {
+		return undefined
 	}
 }
 
@@ -276,12 +287,17 @@ async function joinEnvironmentNow(
 		.at(-1)
 	if (live !== undefined) return { run: runView(live), existing: true }
 
+	let server: RunRecord | undefined
 	if (mode === 'ready') {
-		await requireReadyServer(workspace, environment)
+		server = await requireReadyServer(workspace, environment)
 	} else {
 		const ensured = await ensureEnvironmentServer(workspace, environment, origin)
-		if (ensured.server !== undefined) await waitForServerReady(ensured.server, timeoutMs)
+		if (ensured.server !== undefined) {
+			await waitForServerReady(ensured.server, timeoutMs)
+			server = findRun(ensured.server.runId)
+		}
 	}
+	const environmentServer = server === undefined ? undefined : await serverTraceOf(server)
 	await rememberPlayer(workspace, environment.id, identity)
 	const run = await startConfig(workspace, clientId, origin, {
 		environmentId: environment.id,
@@ -289,6 +305,7 @@ async function joinEnvironmentNow(
 		// The environment owns the connection target; a stored quick-play target
 		// belongs to the single-process recipe and must not steer this client.
 		quickPlay: { multiplayer: address, via: 'init-script' },
+		...(environmentServer === undefined ? {} : { environmentServer }),
 	})
 	return { run, existing: false }
 }

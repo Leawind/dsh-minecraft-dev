@@ -7,6 +7,8 @@
  * their own single marker. Nothing here touches the filesystem or a process.
  */
 
+import { parseAnsi } from './ansi.ts'
+
 /** How far a run got. Ordered: a later phase implies the earlier ones happened. */
 export const PHASES = ['launching', 'window', 'title', 'loading-world', 'in-world'] as const
 
@@ -22,6 +24,10 @@ export interface Readiness {
 	crashReport?: string
 	/** `ERROR`-level lines, which is where a mod's own failures show up first */
 	errorLines: number
+	/** the last ERROR-level line, with terminal styling removed and bounded for display */
+	lastError?: string
+	/** why the run can no longer reach the requested phase without intervention */
+	blocked?: string
 	/** the markers that were found, in log order */
 	markers: string[]
 	/** server runs: the `Done (` line that means the world is up */
@@ -107,6 +113,19 @@ function firstMatch(line: string, patterns: readonly RegExp[]): boolean {
 	return patterns.some((pattern) => pattern.test(line))
 }
 
+const DIAGNOSTIC_TEXT_LIMIT = 300
+
+function cleanLine(line: string): string {
+	return parseAnsi(line)
+		.map((span) => span.text)
+		.join('')
+		.trim()
+}
+
+function clipped(line: string): string {
+	return line.length > DIAGNOSTIC_TEXT_LIMIT ? `${line.slice(0, DIAGNOSTIC_TEXT_LIMIT - 1)}…` : line
+}
+
 /**
  * Read a whole log into a readiness report.
  *
@@ -122,7 +141,11 @@ export function readReadiness(log: string, kind: 'client' | 'server' = 'client')
 	let furthest = -1
 	for (const line of lines) {
 		if (line.length === 0) continue
-		if (firstMatch(line, ERROR_LINE)) readiness.errorLines += 1
+		if (firstMatch(line, ERROR_LINE)) {
+			readiness.errorLines += 1
+			const clean = cleanLine(line)
+			if (clean !== '') readiness.lastError = clipped(clean)
+		}
 		if (firstMatch(line, CRASH)) {
 			readiness.crashed = true
 			readiness.markers.push('crash')
@@ -184,15 +207,17 @@ export function outcomeOf(
 	// A crash report can be written moments before the process leaves; it decides
 	// the outcome either way.
 	if (readiness.crashed) return 'failed'
-	const reached = kind === 'server' ? readiness.serverReady : readiness.phase !== undefined
 	if (wanted !== undefined) {
 		const wantedMet =
 			kind === 'server'
 				? readiness.serverReady
 				: readiness.phase !== undefined && PHASES.indexOf(readiness.phase) >= PHASES.indexOf(wanted)
 		if (wantedMet) return 'ready'
-		return alive ? 'running' : 'incomplete'
 	}
+	// A rejected connection cannot reach the requested phase even if the game
+	// process is still alive on its error screen.
+	if (readiness.blocked !== undefined) return 'failed'
+	if (wanted !== undefined) return alive ? 'running' : 'incomplete'
 	// Nothing was asked for, so being alive is "running": readiness is a phase the
 	// caller names, not a property a live process has on its own.
 	if (alive) return 'running'
